@@ -24,6 +24,7 @@ fn main() -> ExitCode {
         app_id: Manifest::app_id().to_owned(),
         size: Manifest::window_size(),
         appearance: Manifest::appearance(),
+        transparent: cfg!(target_os = "linux"),
         ..AppOptions::default()
     };
 

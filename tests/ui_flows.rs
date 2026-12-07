@@ -152,6 +152,20 @@ fn ProductionRootTestApp() -> impl IntoElement {
     AppShell::render_root(ctrl)
 }
 
+#[cfg(target_os = "linux")]
+#[component]
+fn LinuxHostChromeTestApp() -> impl IntoElement {
+    use nsh_core::desktop::WindowMode;
+    use nsh_core::element::desktop;
+
+    let ctrl = seed_controller();
+    on_key("f9", move |_| {
+        desktop::current_window().set_mode(WindowMode::Maximized);
+    });
+
+    AppShell::render(ctrl)
+}
+
 fn start_headless() -> Headless {
     start_with::<SeededApp>()
 }
@@ -288,6 +302,11 @@ fn dark_mode_renders_and_toggles_process_dependencies_and_properties() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_root_renders_in_host_window_with_csd() {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::geometry::point;
+    use nsh_core::{MountItem, NodeId};
+
     let mut host_config = EngineConfig::new(Manifest::DATA.root::<ProductionRootTestApp>());
     host_config.viewport = Size::new(px(1600.0), px(999.0));
     host_config.environment.idiom = Idiom::Desktop;
@@ -301,10 +320,124 @@ fn linux_root_renders_in_host_window_with_csd() {
         "Linux GPUI must render directly in the host window"
     );
 
-    let mut shell_app = start_headless();
+    let root = Manifest::DATA.root::<WindowedRoot<LinuxHostChromeTestApp>>();
+    let mut shell_cfg = EngineConfig::new(root);
+    shell_cfg.viewport = Size::new(px(1600.0), px(999.0));
+    shell_cfg.environment.idiom = Idiom::Desktop;
+    shell_cfg.environment.os = Os::Linux;
+    shell_cfg.environment.reduce_motion = true;
+
+    let mut shell_app = Headless::start(shell_cfg).expect("headless starts");
+    let captured_styles = Arc::new(Mutex::new(Vec::new()));
+    let styles_obs = captured_styles.clone();
+    let chrome_id_slot = Arc::new(Mutex::new(None));
+    let chrome_obs = chrome_id_slot.clone();
+    let backdrop_id_slot = Arc::new(Mutex::new(None));
+    let backdrop_obs = backdrop_id_slot.clone();
+
+    shell_app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                    Some("linux-window-chrome") => {
+                        *chrome_obs.lock().unwrap() = Some(*id);
+                    }
+
+                    Some("modal-backdrop") => {
+                        *backdrop_obs.lock().unwrap() = Some(*id);
+                    }
+
+                    _ => {}
+                },
+
+                MountItem::ViewStyle { id, style } => {
+                    styles_obs.lock().unwrap().push((*id, (**style).clone()));
+                }
+
+                _ => {}
+            }
+        }
+    });
+
+    shell_app.first_render().expect("first render");
     shell_app
         .wait_for(Manifest::window_title())
         .expect("Linux CSD title bar visible");
+
+    let window_chrome = shell_app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("linux-window-chrome"))
+        .expect("Linux CSD root window frame mounted");
+    assert_eq!(window_chrome.bounds.size, Size::new(px(1600.0), px(999.0)));
+
+    let chrome_id = chrome_id_slot
+        .lock()
+        .unwrap()
+        .expect("linux-window-chrome id captured");
+
+    let latest_style_of = |target: NodeId, start_idx: usize| {
+        captured_styles
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(start_idx)
+            .rev()
+            .find(|(id, _)| *id == target)
+            .map(|(_, s)| s.clone())
+    };
+
+    let normal_style =
+        latest_style_of(chrome_id, 0).expect("normal window root ViewStyle captured");
+    assert!(normal_style.overflow_hidden);
+    assert_eq!(normal_style.border_radius, px(8.0));
+    assert_eq!(normal_style.borders.widths.top, px(1.0));
+
+    // 打开任意模态弹窗（如「关于」），验证 Linux 常规窗口态下遮罩内缩 1pt 并跟随窗口内圆角裁切（7pt）。
+    shell_app.press("label:主菜单").expect("open main menu");
+    shell_app
+        .press("关于系统监视器(A)")
+        .expect("open about dialog");
+    shell_app
+        .wait_for("查看当前进程并监视系统状态")
+        .expect("about dialog visible");
+
+    let backdrop_id = backdrop_id_slot
+        .lock()
+        .unwrap()
+        .expect("modal-backdrop id captured");
+    let backdrop_node = shell_app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.id == backdrop_id)
+        .expect("modal-backdrop layout node");
+    assert_eq!(backdrop_node.bounds.origin, point(px(1.0), px(1.0)));
+    assert_eq!(backdrop_node.bounds.size, Size::new(px(1598.0), px(997.0)));
+
+    let normal_backdrop =
+        latest_style_of(backdrop_id, 0).expect("normal modal backdrop ViewStyle captured");
+    assert!(normal_backdrop.overflow_hidden);
+    assert_eq!(normal_backdrop.border_radius, px(7.0));
+
+    // 最大化窗口时根容器与弹窗遮罩同步退回直角（0pt）与无边框/零内缩。
+    let prev_len = captured_styles.lock().unwrap().len();
+    shell_app
+        .press_key("f9")
+        .expect("maximize host window via shortcut");
+    shell_app
+        .wait_for(Manifest::window_title())
+        .expect("title bar stays visible");
+
+    let max_style =
+        latest_style_of(chrome_id, prev_len).expect("maximized window root ViewStyle captured");
+    assert_eq!(max_style.border_radius, px(0.0));
+    assert_eq!(max_style.borders.widths.top, px(0.0));
+
+    let max_backdrop = latest_style_of(backdrop_id, prev_len)
+        .expect("maximized modal backdrop ViewStyle captured");
+    assert_eq!(max_backdrop.border_radius, px(0.0));
 }
 
 #[component]

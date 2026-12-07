@@ -8,7 +8,11 @@ use nsh_base::{
     SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
 };
 use nsh_core::ModalAnimation;
+#[cfg(target_os = "linux")]
+use nsh_core::desktop::WindowMode;
 use nsh_core::element::StyleRefinement;
+#[cfg(target_os = "linux")]
+use nsh_core::element::desktop;
 use nsh_core::prelude::*;
 use nsh_core::text_edit;
 
@@ -576,15 +580,15 @@ impl Controls {
                     Palette::card()
                 }
             })
+            .border_b_1()
             .style_with(move |s| {
                 let inner_r = px((Palette::radius().0 - 1.0).max(0.0));
 
                 if open() {
-                    s.rounded_t(inner_r)
-                        .border_b_1()
-                        .border_b_color(Palette::border())
+                    s.rounded_t(inner_r).border_b_color(Palette::border())
                 } else {
                     s.rounded(inner_r)
+                        .border_b_color(AdaptiveColor::TRANSPARENT)
                 }
             })
             .hover(|s| s.bg(Palette::active_item))
@@ -705,6 +709,37 @@ impl Controls {
             cancel_for_key();
         });
 
+        let mut backdrop = view()
+            .test_id("modal-backdrop")
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .bg(Palette::backdrop);
+
+        #[cfg(target_os = "linux")]
+        {
+            let window = desktop::current_window();
+            let normal_window = computed(move || {
+                window
+                    .state()
+                    .is_none_or(|state| state.mode == WindowMode::Normal)
+            });
+
+            // 模态窗口在 `surface.root` 上铺满宿主尺寸，不经过 `AppShell` 的 `overflow_hidden`；
+            // 常规态同步内缩 `1pt` 并跟随窗口内圆角裁切，避免遮罩渗出透明圆角或遮挡外描边。
+            backdrop = backdrop
+                .overflow_hidden()
+                .m(move || px(if normal_window.get() { 1.0 } else { 0.0 }))
+                .rounded(move || {
+                    if normal_window.get() {
+                        px((Palette::radius().0 - 1.0).max(0.0))
+                    } else {
+                        px(0.0)
+                    }
+                });
+        }
+
         nsh_base::dialog()
             .label(label)
             .close_on_escape(true)
@@ -718,23 +753,17 @@ impl Controls {
             .role(role)
             .on_cancel(move || cancel_for_modal())
             .child(
-                view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .p_5()
-                    .bg(Palette::backdrop)
-                    .child(
-                        Self::card_surface()
-                            .bind_motion(&card_motion)
-                            .w_full()
-                            .max_w(max_width)
-                            .max_h(px(580.0))
-                            .overflow_hidden()
-                            .flex_col()
-                            .shadow_xl()
-                            .child(body),
-                    ),
+                backdrop.child(
+                    Self::card_surface()
+                        .bind_motion(&card_motion)
+                        .w_full()
+                        .max_w(max_width)
+                        .max_h(px(580.0))
+                        .overflow_hidden()
+                        .flex_col()
+                        .shadow_xl()
+                        .child(body),
+                ),
             )
     }
 

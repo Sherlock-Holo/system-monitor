@@ -3,7 +3,7 @@
 ## Target & Visual Language
 
 - **Framework**: Native Shell 0.8.1 (`nsh-core` / `nsh-base` / `nsh-platform-gpui` 0.8.1) + `nsh-manifest` + `nsh-csd`.
-- **Target family**: Desktop (GPUI, default `1600×999`, minimum `840×560`). Linux/Wayland clients without server decorations render `nsh-csd::title_bar()` (`34pt`) and `ResizeEdges::all()`; macOS uses native window chrome (`nsh-csd` gated behind `#[cfg(not(target_os = "macos"))]`).
+- **Target family**: Desktop (GPUI, default `1600×999`, minimum `840×560`). Linux/Wayland clients without server decorations render `nsh-csd::title_bar()` (`34pt`), `ResizeEdges::all()`, and a transparent host surface clipped to `Palette::radius()` (`8pt`) with a `1pt` `Palette::window_border(focused)` outline in normal mode (`Controls::modal_dialog` backdrop insets `1pt` and clips to the inner `7pt` radius; maximized/full-screen windows revert to square borderless edges); macOS uses native window chrome (`nsh-csd` gated behind `#[cfg(not(target_os = "macos"))]`).
 - **Color source of truth**: `theme.json` (`light` and `dark` tokens), accessed strictly via `src/ui/palette.rs` (`nsh_base::theme()`). Presentation modules and feature views contain zero raw hex/rgba literals or palette classes.
 - **Visual character («活泼但克制»)**:
   - Restrained cool-neutral canvas (`#f6f7f9` light / `#111419` dark) and crisp `1pt` hairline cards (`#ffffff` / `#181c23`) keep high-density telemetry calm during long monitoring sessions.

@@ -52,7 +52,7 @@ impl ResourcesLayout {
             cpu_footer_h: signal(24.0),
             mem_footer_h: signal(46.0),
             net_footer_h: signal(36.0),
-            disk_footer_h: signal(16.0),
+            disk_footer_h: signal(15.0),
             x_footer_h: signal(16.0),
         }
     }

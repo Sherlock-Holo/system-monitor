@@ -50,6 +50,14 @@ impl Palette {
         Self::token("border-strong")
     }
 
+    pub fn window_border(focused: bool) -> AdaptiveColor {
+        if focused {
+            Self::border_strong()
+        } else {
+            Self::border()
+        }
+    }
+
     pub fn input_border() -> AdaptiveColor {
         theme().input
     }

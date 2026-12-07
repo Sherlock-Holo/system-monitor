@@ -5,7 +5,8 @@ use std::time::Duration;
 use nsh_base::{Anchor, ToastManager, ToastMotion, ToastOptions, ToastStackState};
 #[cfg(not(target_os = "linux"))]
 use nsh_core::desktop::QuitMode;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "linux")]
+use nsh_core::desktop::WindowMode;
 use nsh_core::element::desktop;
 use nsh_core::prelude::*;
 use nsh_core::time;
@@ -75,6 +76,43 @@ impl AppShell {
             .flex_col()
             .bg(Palette::canvas)
             .text_color(Palette::ink);
+
+        #[cfg(target_os = "linux")]
+        {
+            let window = desktop::current_window();
+            let normal_window = computed({
+                let window = window.clone();
+
+                move || {
+                    window
+                        .state()
+                        .is_none_or(|state| state.mode == WindowMode::Normal)
+                }
+            });
+            let focused_window = computed(move || window.state().is_none_or(|state| state.focused));
+
+            shell = shell
+                .test_id("linux-window-chrome")
+                .overflow_hidden()
+                .rounded(move || {
+                    if normal_window.get() {
+                        Palette::radius()
+                    } else {
+                        px(0.0)
+                    }
+                })
+                .border(move || px(if normal_window.get() { 1.0 } else { 0.0 }))
+                .border_color(move || {
+                    if normal_window.get() {
+                        Palette::window_border(focused_window.get())
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .transition_colors()
+                .duration(move || MotionTokens::duration_ms(MotionTokens::INSTANT_MS))
+                .ease_out();
+        }
 
         if let Some(font_sans) = Fonts::sans_stack() {
             shell = shell.font_family(font_sans);
