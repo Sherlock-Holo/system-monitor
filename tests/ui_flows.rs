@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nsh_core::Size;
-use nsh_core::element::Root;
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
@@ -158,9 +157,9 @@ fn start_headless() -> Headless {
 }
 
 fn start_with<C: Component<Props = ()>>() -> Headless {
-    let root: Root = Manifest::DATA.root::<WindowedRoot<C>>();
+    let root = Manifest::DATA.root::<WindowedRoot<C>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1120.0), px(740.0));
+    config.viewport = Size::new(px(1600.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
 
@@ -193,9 +192,9 @@ fn switches_between_resources_processes_and_filesystems_tabs() {
 
 #[test]
 fn opens_shortcuts_about_and_search_open_files_dialogs_with_reduced_motion() {
-    let root: Root = Manifest::DATA.root::<WindowedRoot<SeededApp>>();
+    let root = Manifest::DATA.root::<WindowedRoot<SeededApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1120.0), px(740.0));
+    config.viewport = Size::new(px(1600.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = true;
@@ -290,7 +289,7 @@ fn dark_mode_renders_and_toggles_process_dependencies_and_properties() {
 #[test]
 fn linux_root_renders_in_host_window_with_csd() {
     let mut host_config = EngineConfig::new(Manifest::DATA.root::<ProductionRootTestApp>());
-    host_config.viewport = Size::new(px(1120.0), px(740.0));
+    host_config.viewport = Size::new(px(1600.0), px(999.0));
     host_config.environment.idiom = Idiom::Desktop;
     host_config.environment.os = Os::Linux;
     host_config.environment.reduce_motion = true;
@@ -451,9 +450,9 @@ fn pushing_new_sample_starts_native_linear_scroll_animation() {
     use nsh_core::keymap::Modifiers;
     use nsh_core::{EventKind, EventPayload, MountItem, MouseEvent};
 
-    let root: Root = Manifest::DATA.root::<WindowedRoot<SmoothScrollPlotApp>>();
+    let root = Manifest::DATA.root::<WindowedRoot<SmoothScrollPlotApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1120.0), px(740.0));
+    config.viewport = Size::new(px(1600.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = false;
@@ -559,6 +558,466 @@ fn pushing_new_sample_starts_native_linear_scroll_animation() {
     assert!(
         has_linear_scroll,
         "pushing a new sample must trigger native linear Tween scroll animation on X axis"
+    );
+}
+
+#[component]
+fn Seeded24CoreApp() -> impl IntoElement {
+    let ctrl = seed_controller();
+
+    ctrl.resources.update(|snap| {
+        snap.core_count = 24;
+        snap.cpu_cores_percent = (0..24).map(|i| 4.0 + (i % 9) as f64 * 3.1).collect();
+
+        for pt in &mut snap.history {
+            pt.cpu_cores = (0..24)
+                .map(|i| 5.0 + ((i + pt.seq as usize) % 10) as f64 * 2.5)
+                .collect();
+        }
+    });
+
+    AppShell::render(ctrl)
+}
+
+#[test]
+fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_desktop_motion() {
+    let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+    // 真实桌面默认开启动效，验证 Collapsible::reveal(true) 不会导致图表高度坍缩。
+    config.environment.reduce_motion = false;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    app.first_render().expect("first render");
+    app.wait_for("CPU24").expect("24-core CPU legend visible");
+    app.wait_for("正在接收").expect("network footer visible");
+
+    let stage_bounds = |app: &Headless, label: &str| {
+        let id = app.screen().id(label).expect(label);
+
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .expect("stage layout node")
+            .bounds
+    };
+
+    let tid_bounds = |app: &Headless, tid: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some(tid))
+            .expect(tid)
+            .bounds
+    };
+
+    let assert_footer_inside_card = |app: &Headless, card_tid: &str, footer_tid: &str| {
+        let card = tid_bounds(app, card_tid);
+        let footer = tid_bounds(app, footer_tid);
+
+        assert!(
+            footer.origin.y >= card.origin.y
+                && footer.origin.y + footer.size.height
+                    <= card.origin.y + card.size.height + px(0.5),
+            "{footer_tid} ({footer:?}) must fit completely inside {card_tid} ({card:?})"
+        );
+    };
+
+    // 1) 默认 1600×999 + 24 核：三张图表绘图区等高且远高于最小值，底栏完全不被裁切，整页无需滚动。
+    let cpu_large = stage_bounds(&app, "label:CPU 各核心历史占用率曲线");
+    let mem_large = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
+    let net_large = stage_bounds(&app, "label:网络收发速率历史曲线");
+
+    assert!(
+        cpu_large.size.height > px(120.0),
+        "charts must expand dynamically with reduce_motion=false, got {:?}",
+        cpu_large.size.height
+    );
+    assert!(
+        (cpu_large.size.height.0 - mem_large.size.height.0).abs() <= 1.0
+            && (mem_large.size.height.0 - net_large.size.height.0).abs() <= 1.0,
+        "24-core charts must have identical plot heights: cpu={:?}, mem={:?}, net={:?}",
+        cpu_large.size.height,
+        mem_large.size.height,
+        net_large.size.height
+    );
+    assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
+    assert_footer_inside_card(&app, "mem-card", "memory-gauges");
+    assert_footer_inside_card(&app, "net-card", "network-footer");
+
+    let disk_card_large = tid_bounds(&app, "disk-card");
+    assert!(
+        disk_card_large.origin.y + disk_card_large.size.height <= px(999.0),
+        "all sections should fit inside 1600x999 viewport without scrolling: {disk_card_large:?}"
+    );
+
+    // 2) 展开第 4 个分组（磁盘），全部 4 张图表均分高度且仍无需滚动。
+    app.press("label:磁盘").expect("expand disk card");
+    app.wait_for("读取 117.2 KiB/s（累计 8.6 GiB）")
+        .expect("disk footer visible");
+
+    let cpu_4 = stage_bounds(&app, "label:CPU 各核心历史占用率曲线");
+    let mem_4 = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
+    let net_4 = stage_bounds(&app, "label:网络收发速率历史曲线");
+    let disk_4 = stage_bounds(&app, "label:磁盘读写速率历史曲线");
+
+    assert!(
+        (cpu_4.size.height.0 - mem_4.size.height.0).abs() <= 1.0
+            && (mem_4.size.height.0 - net_4.size.height.0).abs() <= 1.0
+            && (net_4.size.height.0 - disk_4.size.height.0).abs() <= 1.0,
+        "all 4 expanded charts must have identical plot heights: cpu={:?}, mem={:?}, net={:?}, disk={:?}",
+        cpu_4.size.height,
+        mem_4.size.height,
+        net_4.size.height,
+        disk_4.size.height
+    );
+    assert_footer_inside_card(&app, "disk-card", "disk-footer");
+    let disk_card_4 = tid_bounds(&app, "disk-card");
+    assert!(
+        disk_card_4.origin.y + disk_card_4.size.height <= px(999.0),
+        "all 4 open sections should fit inside 1600x999 without scrolling: {disk_card_4:?}"
+    );
+
+    // 收起磁盘再缩小到 1120×740，24 核下 3 张图表依然均分压缩且不需滚动。
+    app.press("label:磁盘").expect("collapse disk card");
+    app.wait_for_gone("读取 117.2 KiB/s（累计 8.6 GiB）", Duration::from_secs(1))
+        .expect("disk body collapses");
+
+    app.set_viewport(Size::new(px(1120.0), px(740.0)))
+        .expect("resize viewport to 1120x740");
+    app.wait_for("CPU24")
+        .expect("24-core legend remains visible");
+
+    let cpu_mid = stage_bounds(&app, "label:CPU 各核心历史占用率曲线");
+    let mem_mid = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
+    let net_mid = stage_bounds(&app, "label:网络收发速率历史曲线");
+
+    assert!(
+        cpu_mid.size.height < cpu_large.size.height - px(45.0),
+        "charts should shrink at 1120x740: large={:?}, mid={:?}",
+        cpu_large.size.height,
+        cpu_mid.size.height
+    );
+    assert!(
+        (cpu_mid.size.height.0 - mem_mid.size.height.0).abs() <= 1.0
+            && (mem_mid.size.height.0 - net_mid.size.height.0).abs() <= 1.0,
+        "1120x740 24-core charts must stay equal: cpu={:?}, mem={:?}, net={:?}",
+        cpu_mid.size.height,
+        mem_mid.size.height,
+        net_mid.size.height
+    );
+    assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
+    assert_footer_inside_card(&app, "mem-card", "memory-gauges");
+    assert_footer_inside_card(&app, "net-card", "network-footer");
+    let disk_card_mid = tid_bounds(&app, "disk-card");
+    assert!(
+        disk_card_mid.origin.y + disk_card_mid.size.height <= px(740.0),
+        "24-core 3 sections must fit inside 1120x740 without scrolling: {disk_card_mid:?}"
+    );
+
+    // 3) 极限缩小到 840×560：24 核图例折行后底栏仍完整落在卡片内（绝不被 overflow_hidden 裁切），且图表保持可读最小高度。
+    app.set_viewport(Size::new(px(840.0), px(560.0)))
+        .expect("resize viewport to 840x560");
+    app.wait_for("CPU24").expect("24-core legend still mounted");
+
+    let cpu_min = stage_bounds(&app, "label:CPU 各核心历史占用率曲线");
+    let mem_min = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
+    let net_min = stage_bounds(&app, "label:网络收发速率历史曲线");
+
+    assert!(
+        cpu_min.size.height >= px(64.0)
+            && mem_min.size.height >= px(64.0)
+            && net_min.size.height >= px(64.0),
+        "charts must stay >= 64pt readable minimum at 840x560: cpu={:?}, mem={:?}, net={:?}",
+        cpu_min.size.height,
+        mem_min.size.height,
+        net_min.size.height
+    );
+    assert!(
+        (cpu_min.size.height.0 - mem_min.size.height.0).abs() <= 1.0
+            && (mem_min.size.height.0 - net_min.size.height.0).abs() <= 1.0,
+        "840x560 charts must keep equal plot height: cpu={:?}, mem={:?}, net={:?}",
+        cpu_min.size.height,
+        mem_min.size.height,
+        net_min.size.height
+    );
+    assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
+    assert_footer_inside_card(&app, "mem-card", "memory-gauges");
+    assert_footer_inside_card(&app, "net-card", "network-footer");
+
+    // 在 840×560 小窗下收起 CPU 后，剩余 2 组图表立即放大并完全贴合 560pt 视口无需滚动。
+    app.press("label:CPU").expect("collapse cpu card");
+    app.wait_for_gone("CPU24", Duration::from_secs(1))
+        .expect("cpu body collapses");
+
+    let mem_two = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
+    let net_two = stage_bounds(&app, "label:网络收发速率历史曲线");
+    assert!(
+        mem_two.size.height > mem_min.size.height
+            && (mem_two.size.height.0 - net_two.size.height.0).abs() <= 1.0,
+        "collapsing CPU at 840x560 must expand remaining 2 charts evenly: min={:?}, mem={:?}, net={:?}",
+        mem_min.size.height,
+        mem_two.size.height,
+        net_two.size.height
+    );
+    let disk_card_two = tid_bounds(&app, "disk-card");
+    assert!(
+        disk_card_two.origin.y + disk_card_two.size.height <= px(560.0),
+        "2 open sections must fit inside 840x560 without scrolling: {disk_card_two:?}"
+    );
+}
+
+#[test]
+fn collapsing_and_expanding_sections_never_spring_animate_canvas_frames() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{MountItem, ViewKind};
+
+    let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+    config.environment.reduce_motion = false;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    let canvas_ids = Arc::new(Mutex::new(HashSet::new()));
+    let animated_existing_canvas_frames = Arc::new(Mutex::new(Vec::new()));
+    let collapse_chart_updates = Arc::new(Mutex::new(0usize));
+    let expand_disk_chart_updates = Arc::new(Mutex::new(0usize));
+
+    let ids_obs = canvas_ids.clone();
+    let anim_obs = animated_existing_canvas_frames.clone();
+    let collapse_obs = collapse_chart_updates.clone();
+    let expand_disk_obs = expand_disk_chart_updates.clone();
+
+    app.observe(move |step, batch| {
+        let mut ids = ids_obs.lock().unwrap();
+        let mut created_now = HashSet::new();
+        let mut has_spring = false;
+
+        for item in &batch.items {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Canvas,
+                } => {
+                    ids.insert(*id);
+                    created_now.insert(*id);
+                }
+
+                MountItem::LayoutAnimation(anim) => {
+                    has_spring = anim.update.is_some();
+                }
+
+                MountItem::Frame { id, frame } => {
+                    if has_spring
+                        && ids.contains(id)
+                        && !created_now.contains(id)
+                        && step != "first_render"
+                    {
+                        anim_obs
+                            .lock()
+                            .unwrap()
+                            .push((step.to_owned(), *id, *frame));
+                    }
+                }
+
+                MountItem::Canvas { drawing, .. } if drawing.ops.len() >= 50 => match step {
+                    "press(label:CPU)" => {
+                        *collapse_obs.lock().unwrap() += 1;
+                    }
+
+                    "press(label:磁盘)" => {
+                        *expand_disk_obs.lock().unwrap() += 1;
+                    }
+
+                    _ => {}
+                },
+
+                _ => {}
+            }
+        }
+    });
+
+    app.first_render().expect("first render");
+    app.wait_for("CPU24").expect("24-core legend visible");
+
+    // 1. 收起 CPU：折叠分组冻结自身图表，其余 2 张图表仅重建目标高度画布 1 次（共 2 次），且不触发弹簧帧插值。
+    app.press("label:CPU").expect("collapse cpu");
+    app.wait_for_gone("CPU24", Duration::from_secs(1))
+        .expect("cpu collapsed");
+
+    let collapse_updates = *collapse_chart_updates.lock().unwrap();
+    assert_eq!(
+        collapse_updates, 2,
+        "collapsing CPU should redraw only Mem & Net once each, got {collapse_updates}"
+    );
+
+    // 2. 展开磁盘：首帧即按外层测量宽度绘制完整图表，仅 2 张原有图表调高 + 1 张磁盘新图（共 3 次）。
+    app.press("label:磁盘").expect("expand disk");
+    app.wait_for("读取 117.2 KiB/s（累计 8.6 GiB）")
+        .expect("disk expanded");
+
+    let expand_disk_updates = *expand_disk_chart_updates.lock().unwrap();
+    assert_eq!(
+        expand_disk_updates, 3,
+        "expanding Disk should draw Mem, Net & Disk once each without double layout, got {expand_disk_updates}"
+    );
+
+    // 3. 再次展开 CPU（24 核）：重用计数记录本步画布绘制次数，同样不得对既有画布做弹簧帧插值。
+    *collapse_chart_updates.lock().unwrap() = 0;
+    app.press("label:CPU").expect("re-expand cpu");
+    app.wait_for("CPU24").expect("cpu re-expanded");
+
+    let reexpand_updates = *collapse_chart_updates.lock().unwrap();
+    assert_eq!(
+        reexpand_updates, 4,
+        "re-expanding CPU with 4 open sections should draw each chart once without double layout, got {reexpand_updates}"
+    );
+
+    let bad_frames = animated_existing_canvas_frames.lock().unwrap();
+    assert!(
+        bad_frames.is_empty(),
+        "existing canvas views must never be frame-animated by layout spring during collapse/expand: {bad_frames:?}"
+    );
+    drop(bad_frames);
+
+    // 4. 收起 CPU → 调整窗口宽度至 1120×740 → 重新展开 CPU：
+    //    验证过期本地宽度自动失效，重展开首帧即按新窗口宽度单次绘制且与兄弟图表宽度精确对齐。
+    app.press("label:CPU").expect("collapse cpu before resize");
+    app.wait_for_gone("CPU24", Duration::from_secs(1))
+        .expect("cpu collapsed before resize");
+
+    app.set_viewport(Size::new(px(1120.0), px(740.0)))
+        .expect("resize viewport while cpu collapsed");
+    app.wait_for("正在接收").expect("network remains visible");
+
+    *collapse_chart_updates.lock().unwrap() = 0;
+    app.press("label:CPU").expect("re-expand cpu after resize");
+    app.wait_for("CPU24").expect("cpu re-expanded after resize");
+
+    let resize_reexpand_updates = *collapse_chart_updates.lock().unwrap();
+    assert_eq!(
+        resize_reexpand_updates, 4,
+        "re-expanding CPU after window resize must draw each of the 4 charts once with fresh width, got {resize_reexpand_updates}"
+    );
+
+    let stage_w = |label: &str| {
+        let id = app.screen().id(label).expect(label);
+
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .expect(label)
+            .bounds
+            .size
+            .width
+    };
+    assert_eq!(
+        stage_w("label:CPU 各核心历史占用率曲线"),
+        stage_w("label:内存和交换空间占用历史曲线"),
+        "re-expanded CPU stage width must match sibling percent-gutter chart after resize"
+    );
+}
+
+#[test]
+fn collapsed_sections_skip_scroll_animation_and_canvas_updates_on_new_sample() {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::MountItem;
+    use nsh_core::animation::AnimationOp;
+
+    let root = Manifest::DATA.root::<WindowedRoot<SmoothScrollPlotApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+    config.environment.reduce_motion = false;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    let sample_anim_starts = Arc::new(Mutex::new(0usize));
+    let sample_canvas_updates = Arc::new(Mutex::new(0usize));
+    let collapse_stops = Arc::new(Mutex::new(0usize));
+    let collapse_zero_resets = Arc::new(Mutex::new(0usize));
+    let anim_obs = sample_anim_starts.clone();
+    let canvas_obs = sample_canvas_updates.clone();
+    let stop_obs = collapse_stops.clone();
+    let zero_obs = collapse_zero_resets.clone();
+
+    app.observe(move |step, batch| match step {
+        "press(label:CPU)" => {
+            for item in &batch.items {
+                match item {
+                    MountItem::Animation(AnimationOp::Stop { .. }) => {
+                        *stop_obs.lock().unwrap() += 1;
+                    }
+
+                    MountItem::Animation(AnimationOp::Set { value, .. }) if value.abs() < 0.001 => {
+                        *zero_obs.lock().unwrap() += 1;
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+
+        "press(PushNextSample)" => {
+            for item in &batch.items {
+                match item {
+                    MountItem::Animation(AnimationOp::Start { .. }) => {
+                        *anim_obs.lock().unwrap() += 1;
+                    }
+
+                    MountItem::Canvas { drawing, .. } if drawing.ops.len() >= 20 => {
+                        *canvas_obs.lock().unwrap() += 1;
+                    }
+
+                    _ => {}
+                }
+            }
+        }
+
+        _ => {}
+    });
+
+    app.first_render().expect("first render");
+    app.wait_for("CPU1").expect("initial chart visible");
+
+    // 收起 CPU 后：原地停止平移动画而不重置回 0.0（防止右跳 1 格），且后续新样本只驱动 2 个展开图表。
+    app.press("label:CPU").expect("collapse cpu");
+    app.wait_for_gone("CPU1", Duration::from_secs(1))
+        .expect("cpu collapsed");
+
+    assert_eq!(
+        *collapse_stops.lock().unwrap(),
+        1,
+        "collapsing CPU must stop its scroll animation in place"
+    );
+    assert_eq!(
+        *collapse_zero_resets.lock().unwrap(),
+        0,
+        "collapsing CPU must not jump slide_x back to 0.0"
+    );
+
+    app.press("PushNextSample").expect("push next sample");
+    app.wait_for("总计 42.0% · 2 核心")
+        .expect("new sample applied to summary");
+
+    assert_eq!(
+        *sample_anim_starts.lock().unwrap(),
+        2,
+        "only the 2 open charts (Memory & Network) should start scroll animation"
+    );
+    assert_eq!(
+        *sample_canvas_updates.lock().unwrap(),
+        2,
+        "collapsed CPU & Disk charts must not rebuild canvas on new samples"
     );
 }
 

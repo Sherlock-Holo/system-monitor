@@ -24,33 +24,208 @@ use super::rolling_chart::{
 use crate::state::AppController;
 use crate::sys::TelemetryFormat;
 
+/// 资源页纵向高度预算与各分组测量状态。
+#[derive(Clone)]
+struct ResourcesLayout {
+    viewport_w: Signal<f32>,
+    viewport_h: Signal<f32>,
+    cpu_header_h: Signal<f32>,
+    mem_header_h: Signal<f32>,
+    net_header_h: Signal<f32>,
+    disk_header_h: Signal<f32>,
+    cpu_footer_h: Signal<f32>,
+    mem_footer_h: Signal<f32>,
+    net_footer_h: Signal<f32>,
+    disk_footer_h: Signal<f32>,
+    x_footer_h: Signal<f32>,
+}
+
+impl ResourcesLayout {
+    fn new() -> Self {
+        Self {
+            viewport_w: signal(0.0),
+            viewport_h: signal(0.0),
+            cpu_header_h: signal(31.0),
+            mem_header_h: signal(31.0),
+            net_header_h: signal(31.0),
+            disk_header_h: signal(31.0),
+            cpu_footer_h: signal(24.0),
+            mem_footer_h: signal(46.0),
+            net_footer_h: signal(36.0),
+            disk_footer_h: signal(16.0),
+            x_footer_h: signal(16.0),
+        }
+    }
+
+    fn measure_height(target: Signal<f32>) -> impl Fn(&Bounds<Points>) + 'static {
+        move |b: &Bounds<Points>| {
+            let next = b.size.height.0.max(0.0);
+
+            if (target.get_untracked() - next).abs() > 0.5 {
+                target.set(next);
+            }
+        }
+    }
+
+    fn measure_viewport(&self) -> impl Fn(&Bounds<Points>) + 'static {
+        let w_sig = self.viewport_w;
+        let h_sig = self.viewport_h;
+
+        move |b: &Bounds<Points>| {
+            let next_w = b.size.width.0.max(0.0);
+            let next_h = b.size.height.0.max(0.0);
+
+            if (w_sig.get_untracked() - next_w).abs() > 0.5 {
+                w_sig.set(next_w);
+            }
+
+            if (h_sig.get_untracked() - next_h).abs() > 0.5 {
+                h_sig.set(next_h);
+            }
+        }
+    }
+
+    fn width_deduction(right_gutter: Points) -> f32 {
+        // 外层 `px_3` (24) + 卡片边框 (2) + 内容 `px_3` (24) + 图表 `pl_2` (8) = 58pt。
+        58.0 + right_gutter.0
+    }
+
+    /// 各分组独占的绘图区高度：收起期间冻结为收起前高度，避免收起动画过程中无意义重绘画布。
+    fn section_chart_height(chart_h: Memo<Points>, open: Signal<bool>) -> Memo<Points> {
+        let frozen = stored(untracked(|| chart_h.get()));
+
+        computed(move || {
+            if open.get() {
+                let next = chart_h.get();
+                frozen.replace(next);
+                next
+            } else {
+                frozen.get()
+            }
+        })
+    }
+
+    fn chart_height(&self, controller: AppController) -> Memo<Points> {
+        let layout = self.clone();
+
+        computed(move || {
+            let avail = layout.viewport_h.get();
+
+            if avail <= 1.0 {
+                return px(ResourcesView::DEFAULT_CHART_HEIGHT);
+            }
+
+            let open_flags = [
+                controller.cpu_open.get(),
+                controller.mem_open.get(),
+                controller.net_open.get(),
+                controller.disk_open.get(),
+            ];
+            let headers = [
+                layout.cpu_header_h.get(),
+                layout.mem_header_h.get(),
+                layout.net_header_h.get(),
+                layout.disk_header_h.get(),
+            ];
+            let footers = [
+                layout.cpu_footer_h.get(),
+                layout.mem_footer_h.get(),
+                layout.net_footer_h.get(),
+                layout.disk_footer_h.get(),
+            ];
+            let x_h = layout.x_footer_h.get();
+
+            let mut expanded_count = 0usize;
+            let mut fixed_h = ResourcesView::OUTER_PAD_Y + ResourcesView::OUTER_GAP * 3.0;
+
+            for i in 0..4 {
+                fixed_h += headers[i] + ResourcesView::CARD_BORDER_Y;
+
+                if open_flags[i] {
+                    expanded_count += 1;
+                    fixed_h += ResourcesView::BODY_CHROME_Y + x_h + footers[i];
+                }
+            }
+
+            if expanded_count == 0 {
+                return px(ResourcesView::MIN_CHART_HEIGHT);
+            }
+
+            // 预留 1pt 浮点取整余量，避免内容恰等于视口高度时触发多余滚动条。
+            let remaining = (avail - fixed_h - 1.0).max(0.0);
+            let per_chart = (remaining / expanded_count as f32)
+                .floor()
+                .max(ResourcesView::MIN_CHART_HEIGHT);
+
+            px(per_chart)
+        })
+    }
+}
+
 /// 资源监控主视图。
 pub struct ResourcesView;
 
 impl ResourcesView {
     const LOG_PERCENT_TICKS: [f64; 7] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0];
+    const LOG_PERCENT_TICKS_COMPACT: [f64; 4] = [0.0, 5.0, 25.0, 100.0];
+    const LINEAR_PERCENT_TICKS: [f64; 6] = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+    const LINEAR_PERCENT_TICKS_COMPACT: [f64; 3] = [0.0, 50.0, 100.0];
     const PERCENT_Y_GUTTER: Points = px(48.0);
     const RATE_Y_GUTTER: Points = px(92.0);
+    const OUTER_PAD_Y: f32 = 20.0;
+    const OUTER_GAP: f32 = 8.0;
+    const CARD_BORDER_Y: f32 = 2.0;
+    const BODY_CHROME_Y: f32 = 22.0;
+    const MIN_CHART_HEIGHT: f32 = 64.0;
+    const DEFAULT_CHART_HEIGHT: f32 = 140.0;
+    const COMPACT_TICKS_THRESHOLD: f32 = 96.0;
 
     pub fn render(controller: AppController) -> impl IntoElement {
-        scroll().flex_1().min_h(px(0.0)).w_full().p_4().child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap_3()
-                .child(Self::cpu_section(controller.clone()))
-                .child(Self::memory_section(controller.clone()))
-                .child(Self::network_section(controller.clone()))
-                .child(Self::disk_section(controller)),
-        )
+        let layout = ResourcesLayout::new();
+        let chart_h = layout.chart_height(controller.clone());
+
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .on_layout(layout.measure_viewport())
+            .child(
+                view()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .flex_col()
+                    .gap_2()
+                    .child(Self::cpu_section(
+                        controller.clone(),
+                        layout.clone(),
+                        chart_h,
+                    ))
+                    .child(Self::memory_section(
+                        controller.clone(),
+                        layout.clone(),
+                        chart_h,
+                    ))
+                    .child(Self::network_section(
+                        controller.clone(),
+                        layout.clone(),
+                        chart_h,
+                    ))
+                    .child(Self::disk_section(controller, layout, chart_h)),
+            )
     }
 
-    fn cpu_section(controller: AppController) -> impl IntoElement {
+    fn cpu_section(
+        controller: AppController,
+        layout: ResourcesLayout,
+        chart_h: Memo<Points>,
+    ) -> impl IntoElement {
+        let cpu_open = controller.cpu_open;
         let ctrl_open = controller.clone();
         let ctrl_toggle = controller.clone();
         let ctrl_summary = controller.clone();
         let ctrl_chart = controller.clone();
-        let ctrl_legend = controller.clone();
+        let ctrl_legend = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
             Controls::mono_text(
@@ -64,39 +239,58 @@ impl ResourcesView {
             .text_color(Palette::ink_muted),
         );
 
-        let body = Controls::card_surface()
+        let cpu_h = ResourcesLayout::section_chart_height(chart_h, cpu_open);
+
+        let body = view()
             .w_full()
-            .p_3p5()
+            .flex_none()
+            .px_3()
+            .py_2()
             .flex_col()
-            .gap_3()
-            .child(Self::cpu_chart(ctrl_chart))
-            .child(Self::cpu_legend(ctrl_legend));
+            .gap_1p5()
+            .child(Self::cpu_chart(
+                ctrl_chart,
+                cpu_h,
+                layout.viewport_w,
+                layout.x_footer_h,
+            ))
+            .child(
+                view()
+                    .test_id("cpu-legend")
+                    .w_full()
+                    .flex_shrink_0()
+                    .on_layout(ResourcesLayout::measure_height(layout.cpu_footer_h))
+                    .child(Self::cpu_legend(ctrl_legend)),
+            );
 
         Controls::collapsible_section(
             "CPU",
             move || ctrl_open.cpu_open.get(),
             move || ctrl_toggle.cpu_open.update(|v| *v = !*v),
+            Some(layout.cpu_header_h),
             summary,
             body,
         )
+        .test_id("cpu-card")
     }
 
-    fn cpu_chart(controller: AppController) -> impl IntoElement {
+    fn cpu_chart(
+        controller: AppController,
+        chart_h: Memo<Points>,
+        parent_width: Signal<f32>,
+        x_footer_h: Signal<f32>,
+    ) -> impl IntoElement {
+        let chart_open = controller.cpu_open;
         let ctrl_int = controller.clone();
         let ctrl_frame = controller.clone();
         let ctrl_tip = controller.clone();
         let ctrl_x = controller;
 
-        let y_ticks = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
-            .into_iter()
-            .map(|pct| ChartYTick {
-                ratio: pct / 100.0,
-                label: SharedString::from(format!("{} %", pct as i32)),
-            })
-            .collect::<Vec<_>>();
-
         RollingChart::render(RollingChartSpec {
-            height: px(176.0),
+            open: chart_open,
+            height: chart_h,
+            parent_width,
+            width_deduction: ResourcesLayout::width_deduction(Self::PERCENT_Y_GUTTER),
             right_gutter: Self::PERCENT_Y_GUTTER,
             accessibility_label: "CPU 各核心历史占用率曲线",
             interval_secs: Rc::new(move || ctrl_int.prefs.with(|p| p.resources_interval_secs)),
@@ -105,6 +299,8 @@ impl ResourcesView {
                     .prefs
                     .with(|p| (p.chart_points.max(2), p.smooth_curves, p.cpu_stacked_area));
                 let hl = ctrl_frame.highlighted_core.get();
+                let compact = chart_h.get().0 < Self::COMPACT_TICKS_THRESHOLD;
+                let y_ticks = Self::percent_ticks(false, compact);
 
                 ctrl_frame.resources.with(|snap| {
                     let cores = snap.core_count.max(1);
@@ -160,7 +356,7 @@ impl ResourcesView {
                         latest_seq: snap.latest_seq,
                         total_points: pts,
                         curve: Self::curve_mode(smooth),
-                        y_ticks: y_ticks.clone(),
+                        y_ticks,
                         series,
                     }
                 })
@@ -178,7 +374,7 @@ impl ResourcesView {
                     }
                 })
             }),
-            x_footer: Self::time_x_footer(ctrl_x).into_element(),
+            x_footer: Self::time_x_footer(ctrl_x, x_footer_h).into_element(),
         })
     }
 
@@ -265,12 +461,17 @@ impl ResourcesView {
             ))
     }
 
-    fn memory_section(controller: AppController) -> impl IntoElement {
+    fn memory_section(
+        controller: AppController,
+        layout: ResourcesLayout,
+        chart_h: Memo<Points>,
+    ) -> impl IntoElement {
+        let mem_open = controller.mem_open;
         let ctrl_open = controller.clone();
         let ctrl_toggle = controller.clone();
         let ctrl_summary = controller.clone();
         let ctrl_chart = controller.clone();
-        let ctrl_gauge = controller.clone();
+        let ctrl_gauge = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
             Controls::mono_text(
@@ -292,31 +493,58 @@ impl ResourcesView {
             .text_color(Palette::ink_muted),
         );
 
-        let body = Controls::card_surface()
+        let mem_h = ResourcesLayout::section_chart_height(chart_h, mem_open);
+
+        let body = view()
             .w_full()
-            .p_3p5()
+            .flex_none()
+            .px_3()
+            .py_2()
             .flex_col()
-            .gap_3()
-            .child(Self::memory_chart(ctrl_chart))
-            .child(Self::memory_gauges(ctrl_gauge));
+            .gap_1p5()
+            .child(Self::memory_chart(
+                ctrl_chart,
+                mem_h,
+                layout.viewport_w,
+                layout.x_footer_h,
+            ))
+            .child(
+                view()
+                    .test_id("memory-gauges")
+                    .w_full()
+                    .flex_shrink_0()
+                    .on_layout(ResourcesLayout::measure_height(layout.mem_footer_h))
+                    .child(Self::memory_gauges(ctrl_gauge)),
+            );
 
         Controls::collapsible_section(
             "内存和交换空间",
             move || ctrl_open.mem_open.get(),
             move || ctrl_toggle.mem_open.update(|v| *v = !*v),
+            Some(layout.mem_header_h),
             summary,
             body,
         )
+        .test_id("mem-card")
     }
 
-    fn memory_chart(controller: AppController) -> impl IntoElement {
+    fn memory_chart(
+        controller: AppController,
+        chart_h: Memo<Points>,
+        parent_width: Signal<f32>,
+        x_footer_h: Signal<f32>,
+    ) -> impl IntoElement {
+        let chart_open = controller.mem_open;
         let ctrl_int = controller.clone();
         let ctrl_frame = controller.clone();
         let ctrl_tip = controller.clone();
         let ctrl_x = controller;
 
         RollingChart::render(RollingChartSpec {
-            height: px(140.0),
+            open: chart_open,
+            height: chart_h,
+            parent_width,
+            width_deduction: ResourcesLayout::width_deduction(Self::PERCENT_Y_GUTTER),
             right_gutter: Self::PERCENT_Y_GUTTER,
             accessibility_label: "内存和交换空间占用历史曲线",
             interval_secs: Rc::new(move || ctrl_int.prefs.with(|p| p.resources_interval_secs)),
@@ -324,24 +552,8 @@ impl ResourcesView {
                 let (pts, smooth, log_scale) = ctrl_frame
                     .prefs
                     .with(|p| (p.chart_points.max(2), p.smooth_curves, p.memory_logarithmic));
-
-                let y_ticks = if log_scale {
-                    Self::LOG_PERCENT_TICKS
-                        .iter()
-                        .map(|&pct| ChartYTick {
-                            ratio: Self::map_log_percent(pct) / 100.0,
-                            label: SharedString::from(format!("{} %", pct as i32)),
-                        })
-                        .collect()
-                } else {
-                    [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
-                        .into_iter()
-                        .map(|pct| ChartYTick {
-                            ratio: pct / 100.0,
-                            label: SharedString::from(format!("{} %", pct as i32)),
-                        })
-                        .collect()
-                };
+                let compact = chart_h.get().0 < Self::COMPACT_TICKS_THRESHOLD;
+                let y_ticks = Self::percent_ticks(log_scale, compact);
 
                 let map_ratio = |pct: f64| {
                     let clamped = pct.clamp(0.0, 100.0);
@@ -402,7 +614,7 @@ impl ResourcesView {
                     }
                 })
             }),
-            x_footer: Self::time_x_footer(ctrl_x).into_element(),
+            x_footer: Self::time_x_footer(ctrl_x, x_footer_h).into_element(),
         })
     }
 
@@ -571,12 +783,17 @@ impl ResourcesView {
             )
     }
 
-    fn network_section(controller: AppController) -> impl IntoElement {
+    fn network_section(
+        controller: AppController,
+        layout: ResourcesLayout,
+        chart_h: Memo<Points>,
+    ) -> impl IntoElement {
+        let net_open = controller.net_open;
         let ctrl_open = controller.clone();
         let ctrl_toggle = controller.clone();
         let ctrl_summary = controller.clone();
         let ctrl_chart = controller.clone();
-        let ctrl_footer = controller.clone();
+        let ctrl_footer = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
             Controls::mono_text(
@@ -598,31 +815,58 @@ impl ResourcesView {
             .text_color(Palette::ink_muted),
         );
 
-        let body = Controls::card_surface()
+        let net_h = ResourcesLayout::section_chart_height(chart_h, net_open);
+
+        let body = view()
             .w_full()
-            .p_3p5()
+            .flex_none()
+            .px_3()
+            .py_2()
             .flex_col()
-            .gap_3()
-            .child(Self::network_chart(ctrl_chart))
-            .child(Self::network_footer(ctrl_footer));
+            .gap_1p5()
+            .child(Self::network_chart(
+                ctrl_chart,
+                net_h,
+                layout.viewport_w,
+                layout.x_footer_h,
+            ))
+            .child(
+                view()
+                    .test_id("network-footer")
+                    .w_full()
+                    .flex_shrink_0()
+                    .on_layout(ResourcesLayout::measure_height(layout.net_footer_h))
+                    .child(Self::network_footer(ctrl_footer)),
+            );
 
         Controls::collapsible_section(
             "网络",
             move || ctrl_open.net_open.get(),
             move || ctrl_toggle.net_open.update(|v| *v = !*v),
+            Some(layout.net_header_h),
             summary,
             body,
         )
+        .test_id("net-card")
     }
 
-    fn network_chart(controller: AppController) -> impl IntoElement {
+    fn network_chart(
+        controller: AppController,
+        chart_h: Memo<Points>,
+        parent_width: Signal<f32>,
+        x_footer_h: Signal<f32>,
+    ) -> impl IntoElement {
+        let chart_open = controller.net_open;
         let ctrl_int = controller.clone();
         let ctrl_frame = controller.clone();
         let ctrl_tip = controller.clone();
         let ctrl_x = controller;
 
         RollingChart::render(RollingChartSpec {
-            height: px(140.0),
+            open: chart_open,
+            height: chart_h,
+            parent_width,
+            width_deduction: ResourcesLayout::width_deduction(Self::RATE_Y_GUTTER),
             right_gutter: Self::RATE_Y_GUTTER,
             accessibility_label: "网络收发速率历史曲线",
             interval_secs: Rc::new(move || ctrl_int.prefs.with(|p| p.resources_interval_secs)),
@@ -635,6 +879,11 @@ impl ResourcesView {
                         p.network_in_bits,
                     )
                 });
+                let steps = if chart_h.get().0 < Self::COMPACT_TICKS_THRESHOLD {
+                    2
+                } else {
+                    4
+                };
 
                 ctrl_frame.resources.with(|snap| {
                     let peak = snap
@@ -644,9 +893,9 @@ impl ResourcesView {
                         .fold(1024.0_f64, f64::max);
                     let y_max = (peak * 1.15).max(1024.0);
 
-                    let y_ticks = (0..=4)
+                    let y_ticks = (0..=steps)
                         .map(|i| {
-                            let ratio = i as f64 / 4.0;
+                            let ratio = i as f64 / steps as f64;
 
                             ChartYTick {
                                 ratio,
@@ -713,7 +962,7 @@ impl ResourcesView {
                     }
                 })
             }),
-            x_footer: Self::time_x_footer(ctrl_x).into_element(),
+            x_footer: Self::time_x_footer(ctrl_x, x_footer_h).into_element(),
         })
     }
 
@@ -859,7 +1108,12 @@ impl ResourcesView {
             )
     }
 
-    fn disk_section(controller: AppController) -> impl IntoElement {
+    fn disk_section(
+        controller: AppController,
+        layout: ResourcesLayout,
+        chart_h: Memo<Points>,
+    ) -> impl IntoElement {
+        let disk_open = controller.disk_open;
         let ctrl_open = controller.clone();
         let ctrl_toggle = controller.clone();
         let ctrl_summary = controller.clone();
@@ -887,8 +1141,13 @@ impl ResourcesView {
             .text_color(Palette::ink_muted),
         );
 
+        let disk_h = ResourcesLayout::section_chart_height(chart_h, disk_open);
+
         let chart = RollingChart::render(RollingChartSpec {
-            height: px(130.0),
+            open: disk_open,
+            height: disk_h,
+            parent_width: layout.viewport_w,
+            width_deduction: ResourcesLayout::width_deduction(Self::RATE_Y_GUTTER),
             right_gutter: Self::RATE_Y_GUTTER,
             accessibility_label: "磁盘读写速率历史曲线",
             interval_secs: Rc::new(move || ctrl_int.prefs.with(|p| p.resources_interval_secs)),
@@ -896,6 +1155,11 @@ impl ResourcesView {
                 let (pts, smooth, iec) = ctrl_frame
                     .prefs
                     .with(|p| (p.chart_points.max(2), p.smooth_curves, p.resources_iec));
+                let steps = if disk_h.get().0 < Self::COMPACT_TICKS_THRESHOLD {
+                    2
+                } else {
+                    4
+                };
 
                 ctrl_frame.resources.with(|snap| {
                     let peak = snap
@@ -905,9 +1169,9 @@ impl ResourcesView {
                         .fold(1024.0_f64, f64::max);
                     let y_max = (peak * 1.15).max(1024.0);
 
-                    let y_ticks = (0..=4)
+                    let y_ticks = (0..=steps)
                         .map(|i| {
-                            let ratio = i as f64 / 4.0;
+                            let ratio = i as f64 / steps as f64;
 
                             ChartYTick {
                                 ratio,
@@ -982,21 +1246,26 @@ impl ResourcesView {
                     }
                 })
             }),
-            x_footer: Self::time_x_footer(ctrl_x).into_element(),
+            x_footer: Self::time_x_footer(ctrl_x, layout.x_footer_h).into_element(),
         });
 
-        let body = Controls::card_surface()
+        let body = view()
             .w_full()
-            .p_3p5()
+            .flex_none()
+            .px_3()
+            .py_2()
             .flex_col()
-            .gap_3()
+            .gap_1p5()
             .child(chart)
             .child(
                 view()
+                    .test_id("disk-footer")
+                    .flex_shrink_0()
                     .flex_row()
                     .items_center()
                     .gap_8()
                     .px_2()
+                    .on_layout(ResourcesLayout::measure_height(layout.disk_footer_h))
                     .child(
                         view()
                             .flex_row()
@@ -1051,18 +1320,21 @@ impl ResourcesView {
             "磁盘",
             move || ctrl_open.disk_open.get(),
             move || ctrl_toggle.disk_open.update(|v| *v = !*v),
+            Some(layout.disk_header_h),
             summary,
             body,
         )
+        .test_id("disk-card")
     }
 
-    fn time_x_footer(controller: AppController) -> impl IntoElement {
+    fn time_x_footer(controller: AppController, x_footer_h: Signal<f32>) -> impl IntoElement {
         view()
             .w_full()
             .flex_row()
             .items_center()
             .justify_between()
-            .pt_1()
+            .pt_0p5()
+            .on_layout(ResourcesLayout::measure_height(x_footer_h))
             .children((0..6).map(move |i| {
                 let c = controller.clone();
 
@@ -1079,6 +1351,38 @@ impl ResourcesView {
                 .text_size(px(10.5))
                 .text_color(Palette::ink_muted)
             }))
+    }
+
+    fn percent_ticks(log_scale: bool, compact: bool) -> Vec<ChartYTick> {
+        if log_scale {
+            let ticks = if compact {
+                Self::LOG_PERCENT_TICKS_COMPACT.as_slice()
+            } else {
+                Self::LOG_PERCENT_TICKS.as_slice()
+            };
+
+            ticks
+                .iter()
+                .map(|&pct| ChartYTick {
+                    ratio: Self::map_log_percent(pct) / 100.0,
+                    label: SharedString::from(format!("{} %", pct as i32)),
+                })
+                .collect()
+        } else {
+            let ticks = if compact {
+                Self::LINEAR_PERCENT_TICKS_COMPACT.as_slice()
+            } else {
+                Self::LINEAR_PERCENT_TICKS.as_slice()
+            };
+
+            ticks
+                .iter()
+                .map(|&pct| ChartYTick {
+                    ratio: pct / 100.0,
+                    label: SharedString::from(format!("{} %", pct as i32)),
+                })
+                .collect()
+        }
     }
 
     fn curve_mode(smooth: bool) -> ChartCurveMode {

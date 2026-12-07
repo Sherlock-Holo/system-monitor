@@ -46,7 +46,10 @@ pub struct RollingChartFrame {
 
 /// 滚动图表输入配置。
 pub struct RollingChartSpec {
-    pub height: Points,
+    pub open: Signal<bool>,
+    pub height: Memo<Points>,
+    pub parent_width: Signal<f32>,
+    pub width_deduction: f32,
     pub right_gutter: Points,
     pub accessibility_label: &'static str,
     pub interval_secs: Rc<dyn Fn() -> f64>,
@@ -59,17 +62,69 @@ pub struct RollingChartSpec {
 pub struct RollingChart;
 
 impl RollingChart {
+    fn empty_frame() -> RollingChartFrame {
+        RollingChartFrame {
+            latest_seq: 0,
+            total_points: 2,
+            curve: ChartCurveMode::Linear,
+            y_ticks: Vec::new(),
+            series: Vec::new(),
+        }
+    }
+
     pub fn render(spec: RollingChartSpec) -> impl IntoElement {
-        let viewport_w = signal(0.0_f32);
+        let open = spec.open;
+        let chart_height = spec.height;
+        let measured_w = signal(None::<(f32, f32)>);
+        let frozen_w = stored(0.0_f32);
+        let parent_w = spec.parent_width;
+        let width_deduction = spec.width_deduction;
+
+        // 首次展开挂载时先复用外层已测宽度，避免首帧空白及 `on_layout` 触发二次光栅化；
+        // 收起态期间冻结上次有效宽度，避免后台变化唤醒重绘，并在窗口尺寸改变后自动失效过期测量值。
+        let viewport_w = computed(move || {
+            if !open.get() {
+                return frozen_w.get();
+            }
+
+            let pw = parent_w.get();
+            let est = if pw > 1.0 {
+                (pw - width_deduction).max(0.0)
+            } else {
+                0.0
+            };
+
+            let next = match measured_w.get() {
+                Some((local, at_pw)) if (pw - at_pw).abs() <= 0.5 && local > 1.0 => local,
+
+                _ => est,
+            };
+
+            frozen_w.replace(next);
+            next
+        });
+
         let hovered_x = signal(None::<f32>);
         let tip_w = signal(0.0_f32);
         let slide_x = animated_value(0.0);
         let last_seq = stored(None::<u64>);
+        let was_open = stored(untracked(|| open.get()));
+        let frozen_frame = stored(None::<RollingChartFrame>);
 
+        // 折叠态期间冻结帧数据而不订阅采样流，防止不可见图表每秒重复构建曲线数据或重建画布。
         let frame_sig = computed({
             let frame_fn = spec.frame.clone();
 
-            move || (frame_fn)()
+            move || {
+                if !open.get() {
+                    return frozen_frame.get().unwrap_or_else(Self::empty_frame);
+                }
+
+                let next = (frame_fn)();
+                frozen_frame.replace(Some(next.clone()));
+
+                next
+            }
         });
 
         let seq_sig = computed(move || frame_sig.with(|f| f.latest_seq));
@@ -77,10 +132,17 @@ impl RollingChart {
         let interval_fn = spec.interval_secs.clone();
 
         effect(move || {
+            if !open.get() {
+                was_open.replace(false);
+                slide_x.stop();
+                return;
+            }
+
             let seq = seq_sig.get();
             let pts = pts_sig.get();
             let w = viewport_w.get();
             let reduced = reduce_motion();
+            let prev_open = was_open.replace(true);
             let prev_seq = last_seq.get();
 
             if w <= 0.0 || seq == 0 || reduced {
@@ -91,7 +153,11 @@ impl RollingChart {
 
             let step_px = w / (pts - 1) as f32;
 
-            if prev_seq != Some(seq) {
+            if !prev_open {
+                // 从收起态重新展开时直接对齐最新数据右缘，不派发额外滚动动画。
+                last_seq.replace(Some(seq));
+                slide_x.set(-step_px);
+            } else if prev_seq != Some(seq) {
                 last_seq.replace(Some(seq));
 
                 // 仅在触发新滚动时非追踪读取间隔，避免无关偏好项变更误触发重算。
@@ -110,29 +176,31 @@ impl RollingChart {
         });
 
         let frame_for_canvas = frame_sig;
-        let height_f32 = spec.height.0;
 
-        // 以 `latest_seq` 为 key 同步替换单个合并画布：
+        // 以 `(latest_seq, height_bits)` 为 key 同步替换单个合并画布：
         // 1) 每秒仅光栅化 1 次、每次仅 1 张画布；
-        // 2) 在平移周期的 60/120 帧内 `Drawing` 完全静止，100% 命中 GPUI 瓦片缓存（零 CPU 光栅化）。
+        // 2) 折叠/展开触发高度切换时直接重建为目标高度的新画布，避免原生 `Spring` 逐帧插值画布尺寸
+        //    导致每帧未命中像素缓存并在主线程同步重复光栅化；
+        // 3) 在平移周期的 60/120 帧内 `Drawing` 与画布尺寸完全静止，100% 命中 GPUI 瓦片缓存。
         let rolling_canvas = each(
-            move || vec![seq_sig.get()],
-            |seq| *seq,
-            move |_, _| {
+            move || vec![(seq_sig.get(), chart_height.get().0.to_bits())],
+            |key| *key,
+            move |key, _| {
                 let f = frame_for_canvas;
+                let canvas_h = f32::from_bits(key.get_untracked().1);
 
                 canvas(move || {
                     let w = viewport_w.get();
 
-                    if w <= 1.0 {
+                    if w <= 1.0 || canvas_h <= 1.0 {
                         return Painter::new();
                     }
 
-                    f.with(|frame| Self::paint_frame(frame, w, height_f32))
+                    f.with(|frame| Self::paint_frame(frame, w, canvas_h))
                 })
                 .absolute()
                 .top_0()
-                .bottom_0()
+                .h(px(canvas_h))
                 .left(px(-CANVAS_BLEED_X))
                 .w(move || {
                     let w = viewport_w.get();
@@ -171,7 +239,7 @@ impl RollingChart {
         let plot_stage = view()
             .flex_1()
             .min_w(px(0.0))
-            .h(spec.height)
+            .h(move || chart_height.get())
             .relative()
             .overflow_hidden()
             .accessible(true)
@@ -179,9 +247,21 @@ impl RollingChart {
             .label(spec.accessibility_label)
             .on_layout(move |b: &Bounds<Points>| {
                 let next_w = b.size.width.0.max(0.0);
+                let at_pw = parent_w.get_untracked();
 
-                if (viewport_w.get_untracked() - next_w).abs() > 0.5 {
-                    viewport_w.set(next_w);
+                if at_pw > 1.0 && next_w > 1.0 {
+                    let est = (at_pw - width_deduction).max(0.0);
+                    let needs_update = match measured_w.get_untracked() {
+                        Some((old_w, old_pw)) => {
+                            (old_w - next_w).abs() > 0.5 || (old_pw - at_pw).abs() > 0.5
+                        }
+
+                        None => (next_w - est).abs() > 0.5,
+                    };
+
+                    if needs_update {
+                        measured_w.set(Some((next_w, at_pw)));
+                    }
                 }
             })
             .on_mouse_move(move |ev: &MouseEvent| {
@@ -263,7 +343,7 @@ impl RollingChart {
 
         let y_axis_col = view()
             .w(spec.right_gutter)
-            .h(spec.height)
+            .h(move || chart_height.get())
             .flex_shrink_0()
             .relative()
             .child(each(
@@ -271,13 +351,12 @@ impl RollingChart {
                 |tick| (tick.label.clone(), tick.ratio.to_bits()),
                 move |tick, _| {
                     let tick = tick.get_untracked();
-                    let top_px = Self::y_for_ratio(tick.ratio, height_f32);
 
                     view()
                         .absolute()
                         .left_0()
                         .right_0()
-                        .top(px(top_px - 7.0))
+                        .top(move || px(Self::y_for_ratio(tick.ratio, chart_height.get().0) - 7.0))
                         .h(px(14.0))
                         .pl_2()
                         .justify_center()
@@ -291,18 +370,25 @@ impl RollingChart {
 
         view()
             .w_full()
+            .flex_none()
             .pl_2()
-            .pb_1()
             .flex_col()
             .child(
                 view()
                     .w_full()
+                    .flex_none()
                     .flex_row()
                     .items_stretch()
                     .child(plot_stage)
                     .child(y_axis_col),
             )
-            .child(view().w_full().pr(spec.right_gutter).child(spec.x_footer))
+            .child(
+                view()
+                    .w_full()
+                    .flex_none()
+                    .pr(spec.right_gutter)
+                    .child(spec.x_footer),
+            )
     }
 
     fn y_for_ratio(ratio: f64, height: f32) -> f32 {

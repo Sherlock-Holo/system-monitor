@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    self, ButtonElement, CollapsibleElement, ContextMenuElement, DataTableElement, DataTableStyles,
-    MenuElement, MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement,
-    SliderValue, SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
+    self, ButtonElement, ContextMenuElement, DataTableElement, DataTableStyles, MenuElement,
+    MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement, SliderValue,
+    SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
 };
 use nsh_core::ModalAnimation;
 use nsh_core::element::StyleRefinement;
@@ -549,35 +549,50 @@ impl Controls {
         }
     }
 
-    /// 可折叠资源分组（封装 `nsh_base::collapsible().reveal(true)` 原生弹簧展开/收起）。
+    /// 可折叠资源分组（封装 `nsh_base::collapsible().reveal(true)` 原生弹簧展开/收起，
+    /// 展开态顶栏与内容体合并为同一张连通卡片，收起态恢复独立圆角胶囊）。
     pub fn collapsible_section(
         title: &'static str,
         open: impl Fn() -> bool + Copy + 'static,
         on_toggle: impl Fn() + 'static,
+        header_height: Option<Signal<f32>>,
         summary: impl IntoElement,
         body: impl IntoElement,
-    ) -> CollapsibleElement {
-        let header = nsh_base::button()
+    ) -> View {
+        let mut header = nsh_base::button()
             .accessibility_label(title)
             .on_press(on_toggle)
             .w_full()
+            .flex_shrink_0()
             .flex_row()
             .items_center()
             .justify_between()
             .px_3p5()
-            .py_2()
-            .rounded(Palette::radius)
-            .bg(Palette::card)
-            .border_1()
-            .border_color(move || {
+            .py_1p5()
+            .bg(move || {
                 if open() {
-                    Palette::primary().opacity(0.35)
+                    Palette::surface()
                 } else {
-                    Palette::border()
+                    Palette::card()
+                }
+            })
+            .style_with(move |s| {
+                let inner_r = px((Palette::radius().0 - 1.0).max(0.0));
+
+                if open() {
+                    s.rounded_t(inner_r)
+                        .border_b_1()
+                        .border_b_color(Palette::border())
+                } else {
+                    s.rounded(inner_r)
                 }
             })
             .hover(|s| s.bg(Palette::active_item))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_offset(px(-2.0))
+                    .outline_color(Palette::ring)
+            })
             .transition_colors()
             .duration(move || MotionTokens::duration_ms(MotionTokens::INSTANT_MS))
             .ease_out()
@@ -610,15 +625,42 @@ impl Controls {
             )
             .child(summary);
 
-        nsh_base::collapsible()
+        if let Some(h_sig) = header_height {
+            header = header.on_layout(move |b: &Bounds<Points>| {
+                let next_h = b.size.height.0.max(0.0);
+
+                if (h_sig.get_untracked() - next_h).abs() > 0.5 {
+                    h_sig.set(next_h);
+                }
+            });
+        }
+
+        let collapsible = nsh_base::collapsible()
             .open(open)
             .reveal(move || !reduce_motion())
             .reveal_spring(Some(Spring::new(180.0)))
             .w_full()
+            .flex_none()
             .flex_col()
-            .gap_2()
             .child(header)
-            .content(body)
+            .content(body);
+
+        Self::card_surface()
+            .w_full()
+            .flex_none()
+            .flex_col()
+            .overflow_hidden()
+            .border_color(move || {
+                if open() {
+                    Palette::primary().opacity(0.35)
+                } else {
+                    Palette::border()
+                }
+            })
+            .transition_colors()
+            .duration(move || MotionTokens::duration_ms(MotionTokens::INSTANT_MS))
+            .ease_out()
+            .child(collapsible)
     }
 
     /// 树状表格节点展开/折叠触发按钮（含焦点环、按压反馈与无障碍标签）。
