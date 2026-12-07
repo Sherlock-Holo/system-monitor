@@ -1,0 +1,9 @@
+[package]
+name = "nsh-csd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nsh-base = { version = "0.8.1", default-features = false }
+nsh-core = "0.8.1"

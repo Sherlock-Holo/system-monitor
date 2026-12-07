@@ -1,0 +1,21 @@
+{
+  "name": "系统监视器",
+  "id": "io.holo.system_monitor",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "rust": ".",
+  "root": "App",
+  "theme": "theme.json",
+  "window": {
+    "title": "系统监视器",
+    "defaultSize": {
+      "width": 1120,
+      "height": 740
+    },
+    "minSize": {
+      "width": 840,
+      "height": 560
+    }
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "nsh-manifest-macros"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+proc-macro = true
+
+# 编译期就用 nsh-core / nsh-base 的权威解析器校验清单，
+# 让 nsh.json 的每个错误都在 `cargo build` 时暴露，而不是应用跑起来才发现。
+[dependencies]
+nsh-base = { version = "0.8.1", default-features = false }
+nsh-core = "0.8.1"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+serde_json = "1.0.156"
+syn = "2.0.119"

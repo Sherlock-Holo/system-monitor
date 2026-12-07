@@ -1,0 +1,23 @@
+[package]
+name = "system-monitor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["crates/nsh-csd", "crates/nsh-manifest", "crates/nsh-manifest-macros"]
+
+[dependencies]
+env_logger = "0.11.12"
+libc = "0.2.191"
+nsh-base = { version = "0.8.1", default-features = false, features = ["plot"] }
+nsh-core = "0.8.1"
+nsh-manifest = { version = "0.1.0", path = "crates/nsh-manifest" }
+nsh-platform-gpui = { version = "0.8.1", default-features = false, features = ["svg"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+nsh-csd = { version = "0.1.0", path = "crates/nsh-csd" }
+
+[dev-dependencies]
+nsh-engine = { version = "0.8.1", default-features = false }
+nsh-testing = { version = "0.8.1", default-features = false }
