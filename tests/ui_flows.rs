@@ -173,7 +173,7 @@ fn start_headless() -> Headless {
 fn start_with<C: Component<Props = ()>>() -> Headless {
     let root = Manifest::DATA.root::<WindowedRoot<C>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
 
@@ -208,7 +208,7 @@ fn switches_between_resources_processes_and_filesystems_tabs() {
 fn opens_shortcuts_about_and_search_open_files_dialogs_with_reduced_motion() {
     let root = Manifest::DATA.root::<WindowedRoot<SeededApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = true;
@@ -308,7 +308,7 @@ fn linux_root_renders_in_host_window_with_csd() {
     use nsh_core::{MountItem, NodeId};
 
     let mut host_config = EngineConfig::new(Manifest::DATA.root::<ProductionRootTestApp>());
-    host_config.viewport = Size::new(px(1600.0), px(999.0));
+    host_config.viewport = Size::new(px(1720.0), px(999.0));
     host_config.environment.idiom = Idiom::Desktop;
     host_config.environment.os = Os::Linux;
     host_config.environment.reduce_motion = true;
@@ -322,7 +322,7 @@ fn linux_root_renders_in_host_window_with_csd() {
 
     let root = Manifest::DATA.root::<WindowedRoot<LinuxHostChromeTestApp>>();
     let mut shell_cfg = EngineConfig::new(root);
-    shell_cfg.viewport = Size::new(px(1600.0), px(999.0));
+    shell_cfg.viewport = Size::new(px(1720.0), px(999.0));
     shell_cfg.environment.idiom = Idiom::Desktop;
     shell_cfg.environment.os = Os::Linux;
     shell_cfg.environment.reduce_motion = true;
@@ -370,7 +370,7 @@ fn linux_root_renders_in_host_window_with_csd() {
         .into_iter()
         .find(|n| n.test_id.as_deref() == Some("linux-window-chrome"))
         .expect("Linux CSD root window frame mounted");
-    assert_eq!(window_chrome.bounds.size, Size::new(px(1600.0), px(999.0)));
+    assert_eq!(window_chrome.bounds.size, Size::new(px(1720.0), px(999.0)));
 
     let chrome_id = chrome_id_slot
         .lock()
@@ -414,7 +414,7 @@ fn linux_root_renders_in_host_window_with_csd() {
         .find(|n| n.id == backdrop_id)
         .expect("modal-backdrop layout node");
     assert_eq!(backdrop_node.bounds.origin, point(px(1.0), px(1.0)));
-    assert_eq!(backdrop_node.bounds.size, Size::new(px(1598.0), px(997.0)));
+    assert_eq!(backdrop_node.bounds.size, Size::new(px(1718.0), px(997.0)));
 
     let normal_backdrop =
         latest_style_of(backdrop_id, 0).expect("normal modal backdrop ViewStyle captured");
@@ -585,7 +585,7 @@ fn pushing_new_sample_starts_native_linear_scroll_animation() {
 
     let root = Manifest::DATA.root::<WindowedRoot<SmoothScrollPlotApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = false;
@@ -716,7 +716,7 @@ fn Seeded24CoreApp() -> impl IntoElement {
 fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_desktop_motion() {
     let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     // 真实桌面默认开启动效，验证 Collapsible::reveal(true) 不会导致图表高度坍缩。
@@ -759,7 +759,7 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
         );
     };
 
-    // 1) 默认 1600×999 + 24 核：三张图表绘图区等高且远高于最小值，底栏完全不被裁切，整页无需滚动。
+    // 1) 默认 1720×999 + 24 核：三张图表绘图区等高且远高于最小值，底栏完全不被裁切，整页无需滚动。
     let cpu_large = stage_bounds(&app, "label:CPU 各核心历史占用率曲线");
     let mem_large = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
     let net_large = stage_bounds(&app, "label:网络收发速率历史曲线");
@@ -784,7 +784,7 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
     let disk_card_large = tid_bounds(&app, "disk-card");
     assert!(
         disk_card_large.origin.y + disk_card_large.size.height <= px(999.0),
-        "all sections should fit inside 1600x999 viewport without scrolling: {disk_card_large:?}"
+        "all sections should fit inside 1720x999 viewport without scrolling: {disk_card_large:?}"
     );
 
     // 2) 展开第 4 个分组（磁盘），全部 4 张图表均分高度且仍无需滚动。
@@ -811,7 +811,7 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
     let disk_card_4 = tid_bounds(&app, "disk-card");
     assert!(
         disk_card_4.origin.y + disk_card_4.size.height <= px(999.0),
-        "all 4 open sections should fit inside 1600x999 without scrolling: {disk_card_4:?}"
+        "all 4 open sections should fit inside 1720x999 without scrolling: {disk_card_4:?}"
     );
 
     // 收起磁盘再缩小到 1120×740，24 核下 3 张图表依然均分压缩且不需滚动。
@@ -912,7 +912,7 @@ fn collapsing_and_expanding_sections_never_spring_animate_canvas_frames() {
 
     let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = false;
@@ -1068,7 +1068,7 @@ fn collapsed_sections_skip_scroll_animation_and_canvas_updates_on_new_sample() {
 
     let root = Manifest::DATA.root::<WindowedRoot<SmoothScrollPlotApp>>();
     let mut config = EngineConfig::new(root);
-    config.viewport = Size::new(px(1600.0), px(999.0));
+    config.viewport = Size::new(px(1720.0), px(999.0));
     config.environment.idiom = Idiom::Desktop;
     config.environment.os = Os::Linux;
     config.environment.reduce_motion = false;

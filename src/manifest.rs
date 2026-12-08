@@ -15,14 +15,14 @@ mod tests {
         assert_eq!(Manifest::name(), "系统监视器");
         assert_eq!(Manifest::app_id(), "io.holo.system_monitor");
         assert_eq!(Manifest::window_title(), "系统监视器");
-        assert_eq!(Manifest::window_size(), (1600, 999));
+        assert_eq!(Manifest::window_size(), (1720, 999));
         assert_eq!(Manifest::appearance(), Appearance::System);
 
         let main = Manifest::main_window();
         assert_eq!(
             main.default_size,
             Some(geometry::Size::new(
-                geometry::px(1600.0),
+                geometry::px(1720.0),
                 geometry::px(999.0),
             ))
         );
