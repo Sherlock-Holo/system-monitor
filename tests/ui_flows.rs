@@ -1208,3 +1208,96 @@ fn process_shortcuts_and_reorder_preserve_process_identity() {
         .expect("must target locked gnome-shell identity, not reordered row 0");
     app.press("取消").expect("cancel");
 }
+
+#[test]
+fn telemetry_numbers_use_sans_font_with_tabular_nums() {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{FontVariant, MountItem};
+    use nsh_manifest::ThemeFont;
+
+    let sans = Manifest::DATA
+        .theme_font(ThemeFont::Sans)
+        .expect("theme sets font-sans");
+    let mono = Manifest::DATA
+        .theme_font(ThemeFont::Mono)
+        .expect("theme sets font-mono");
+
+    let root = Manifest::DATA.root::<WindowedRoot<SeededApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1720.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+    config.environment.reduce_motion = true;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap_obs = captured.clone();
+
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item
+                && let Some(span) = text.spans.first()
+            {
+                cap_obs.lock().unwrap().push((
+                    text.text.clone(),
+                    span.style.font_family.map(|f| f.name().to_string()),
+                    span.style.font_variant,
+                ));
+            }
+        }
+    });
+
+    app.first_render().expect("first render");
+    app.wait_for("正在接收").expect("network footer visible");
+
+    // 1) 资源页小字（图例百分比、内存汇总、网络速率、Y 轴刻度）均使用 theme.json font-sans + tabular-nums。
+    let items = captured.lock().unwrap();
+    for needle in [
+        "24.0%",
+        "35.6 GiB (57.0%)，共 62.4 GiB",
+        "1.4 MiB/s",
+        "100 %",
+    ] {
+        let (_, family, variant) = items
+            .iter()
+            .rev()
+            .find(|(txt, _, _)| txt.as_str() == needle)
+            .unwrap_or_else(|| panic!("missing telemetry text {needle:?}"));
+
+        assert_eq!(
+            family.as_deref(),
+            Some(sans.as_str()),
+            "{needle:?} must use theme sans font rather than mono"
+        );
+        assert!(
+            variant.has(FontVariant::TABULAR_NUMS),
+            "{needle:?} must enable tabular-nums to prevent numeric jitter"
+        );
+    }
+    drop(items);
+
+    // 2) 快捷键弹窗内普通说明文本继承弹窗根的 font-sans，按键标识仍保留 font-mono。
+    app.press("label:主菜单").expect("open main menu");
+    app.press("键盘快捷键(K)").expect("open shortcuts dialog");
+    app.wait_for("Ctrl+R").expect("shortcut key visible");
+
+    let shortcut_items = captured.lock().unwrap();
+    let (_, label_family, _) = shortcut_items
+        .iter()
+        .rev()
+        .find(|(txt, _, _)| txt.as_str() == "立即刷新")
+        .expect("shortcut label text captured");
+    assert_eq!(
+        label_family.as_deref(),
+        Some(sans.as_str()),
+        "normal text inside modal dialogs must inherit theme font-sans"
+    );
+
+    let (_, key_family, _) = shortcut_items
+        .iter()
+        .rev()
+        .find(|(txt, _, _)| txt.as_str() == "Ctrl+R")
+        .expect("shortcut text Ctrl+R captured");
+    assert_eq!(key_family.as_deref(), Some(mono.as_str()));
+}

@@ -7,7 +7,7 @@
 
 use nsh_core::prelude::*;
 
-use super::controls::{ButtonSize, ButtonVariant, Controls};
+use super::controls::{ButtonSize, ButtonVariant, Controls, KvValueStyle};
 use super::icons::IconKind;
 use super::palette::Palette;
 use crate::state::{ActiveDialog, AppController, PreferencesTab, ThemeMode};
@@ -390,7 +390,7 @@ impl DialogHost {
                                 },
                             ))
                             .child(
-                                Controls::mono_text(
+                                Controls::numeric_text(
                                     move || format!("{}", c_pts_lbl.prefs.with(|p| p.chart_points)),
                                     px(12.5),
                                 )
@@ -774,56 +774,56 @@ impl DialogHost {
                                     .child(Controls::kv_row(
                                         "进程名称",
                                         field(|p, _| p.name.clone()),
-                                        false,
+                                        KvValueStyle::Plain,
                                     ))
                                     .child(Controls::kv_row(
                                         "PID",
                                         field(|p, _| p.pid.to_string()),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "父进程 PPID",
                                         field(|p, _| p.ppid.to_string()),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "用户",
                                         field(|p, _| p.user.clone()),
-                                        false,
+                                        KvValueStyle::Plain,
                                     ))
                                     .child(Controls::kv_row(
                                         "状态",
                                         field(|p, _| p.state.label().to_owned()),
-                                        false,
+                                        KvValueStyle::Plain,
                                     ))
                                     .child(Controls::kv_row(
                                         "线程数",
                                         field(|p, _| p.threads.to_string()),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "CPU 占用",
                                         field(|p, _| format!("{:.1}%", p.cpu_percent)),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "内存",
                                         field(|p, iec| TelemetryFormat::bytes(p.memory_bytes, iec)),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "常驻内存",
                                         field(|p, iec| {
                                             TelemetryFormat::bytes(p.resident_bytes, iec)
                                         }),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "虚拟内存",
                                         field(|p, iec| {
                                             TelemetryFormat::bytes(p.virtual_bytes, iec)
                                         }),
-                                        true,
+                                        KvValueStyle::Tabular,
                                     ))
                                     .child(Controls::kv_row(
                                         "命令行",
@@ -834,7 +834,7 @@ impl DialogHost {
                                                 p.cmdline.clone()
                                             }
                                         }),
-                                        true,
+                                        KvValueStyle::Mono,
                                     ))
                             },
                         )
@@ -937,7 +937,7 @@ impl DialogHost {
                                             .rounded_sm()
                                             .bg(Palette::card)
                                             .child(
-                                                Controls::mono_text(
+                                                Controls::numeric_text(
                                                     format!("{} ({})", row.process_name, row.pid),
                                                     px(12.0),
                                                 )
@@ -975,11 +975,14 @@ impl DialogHost {
             .flex_col()
             .child(Self::dialog_header(controller, "键盘快捷键", None))
             .child(
-                view().w_full().p_4().flex_col().gap_2().children(
-                    items
-                        .into_iter()
-                        .map(|(label, key)| Controls::kv_row(label, move || key.to_owned(), true)),
-                ),
+                view()
+                    .w_full()
+                    .p_4()
+                    .flex_col()
+                    .gap_2()
+                    .children(items.into_iter().map(|(label, key)| {
+                        Controls::kv_row(label, move || key.to_owned(), KvValueStyle::Mono)
+                    })),
             )
     }
 
@@ -1015,7 +1018,10 @@ impl DialogHost {
                             .text_size(px(13.0))
                             .text_color(Palette::ink_muted),
                     )
-                    .child(Controls::mono_text("v0.1.0 · NSH + nsh-gpui", px(12.0))),
+                    .child(
+                        Controls::numeric_text("v0.1.0 · NSH + nsh-gpui", px(12.0))
+                            .text_color(Palette::ink_muted),
+                    ),
             )
     }
 }

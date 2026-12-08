@@ -228,7 +228,7 @@ impl ResourcesView {
         let ctrl_legend = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
-            Controls::mono_text(
+            Controls::numeric_text(
                 move || {
                     ctrl_summary.resources.with(|r| {
                         format!("总计 {:.1}% · {} 核心", r.cpu_total_percent, r.core_count)
@@ -439,7 +439,7 @@ impl ResourcesView {
                                 .text_color(Palette::ink_body),
                         )
                         .child(
-                            Controls::mono_text(
+                            Controls::numeric_text(
                                 move || {
                                     ctrl_val.resources.with(|snap| {
                                         let pct = snap
@@ -474,7 +474,7 @@ impl ResourcesView {
         let ctrl_gauge = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
-            Controls::mono_text(
+            Controls::numeric_text(
                 move || {
                     let iec = ctrl_summary.prefs.with(|p| p.resources_iec);
 
@@ -657,7 +657,7 @@ impl ResourcesView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::ink),
                             )
-                            .child(Controls::mono_text(
+                            .child(Controls::numeric_text(
                                 move || {
                                     let iec = ctrl_mem.prefs.with(|p| p.resources_iec);
 
@@ -673,7 +673,7 @@ impl ResourcesView {
                                 px(12.5),
                             ))
                             .child(
-                                Controls::mono_text(
+                                Controls::numeric_text(
                                     move || {
                                         let iec = ctrl_mem.prefs.with(|p| p.resources_iec);
 
@@ -721,7 +721,7 @@ impl ResourcesView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::ink),
                             )
-                            .child(Controls::mono_text(
+                            .child(Controls::numeric_text(
                                 move || {
                                     let iec = ctrl_swap.prefs.with(|p| p.resources_iec);
 
@@ -796,7 +796,7 @@ impl ResourcesView {
         let ctrl_footer = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
-            Controls::mono_text(
+            Controls::numeric_text(
                 move || {
                     let (iec, bits) = ctrl_summary
                         .prefs
@@ -1005,7 +1005,7 @@ impl ResourcesView {
                                             .text_size(px(12.5))
                                             .text_color(Palette::ink_muted),
                                     )
-                                    .child(Controls::mono_text(
+                                    .child(Controls::numeric_text(
                                         move || {
                                             let (iec, bits) = ctrl_rx
                                                 .prefs
@@ -1028,7 +1028,7 @@ impl ResourcesView {
                                             .text_size(px(12.0))
                                             .text_color(Palette::ink_muted),
                                     )
-                                    .child(Controls::mono_text(
+                                    .child(Controls::numeric_text(
                                         move || {
                                             let iec = ctrl_rx.prefs.with(|p| p.resources_iec);
 
@@ -1070,7 +1070,7 @@ impl ResourcesView {
                                             .text_size(px(12.5))
                                             .text_color(Palette::ink_muted),
                                     )
-                                    .child(Controls::mono_text(
+                                    .child(Controls::numeric_text(
                                         move || {
                                             let (iec, bits) = ctrl_tx
                                                 .prefs
@@ -1093,7 +1093,7 @@ impl ResourcesView {
                                             .text_size(px(12.0))
                                             .text_color(Palette::ink_muted),
                                     )
-                                    .child(Controls::mono_text(
+                                    .child(Controls::numeric_text(
                                         move || {
                                             let iec = ctrl_tx.prefs.with(|p| p.resources_iec);
 
@@ -1124,7 +1124,7 @@ impl ResourcesView {
         let ctrl_x = controller;
 
         let summary = view().flex_row().items_center().gap_3().child(
-            Controls::mono_text(
+            Controls::numeric_text(
                 move || {
                     let iec = ctrl_summary.prefs.with(|p| p.resources_iec);
 
@@ -1275,7 +1275,7 @@ impl ResourcesView {
                                 LegendSize::Sm,
                                 Palette::chart_disk_read,
                             ))
-                            .child(Controls::mono_text(
+                            .child(Controls::numeric_text(
                                 move || {
                                     let iec = ctrl_foot.prefs.with(|p| p.resources_iec);
 
@@ -1299,7 +1299,7 @@ impl ResourcesView {
                                 LegendSize::Sm,
                                 Palette::chart_disk_write,
                             ))
-                            .child(Controls::mono_text(
+                            .child(Controls::numeric_text(
                                 move || {
                                     let iec = ctrl_foot.prefs.with(|p| p.resources_iec);
 

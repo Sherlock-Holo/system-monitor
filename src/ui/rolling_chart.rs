@@ -304,7 +304,7 @@ impl RollingChart {
                             }
                         })
                         .child(
-                            Controls::mono_text(
+                            Controls::numeric_text(
                                 {
                                     let tooltip_fn = tooltip_fn.clone();
 
@@ -361,7 +361,7 @@ impl RollingChart {
                         .pl_2()
                         .justify_center()
                         .child(
-                            Controls::mono_text(tick.label, px(10.5))
+                            Controls::numeric_text(tick.label, px(10.5))
                                 .text_color(Palette::ink_muted)
                                 .whitespace_nowrap(),
                         )

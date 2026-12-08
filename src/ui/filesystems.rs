@@ -89,19 +89,21 @@ impl FileSystemsView {
                                 .gap_2()
                                 .child(IconKind::Disc.render(px(14.5), Palette::ink_muted))
                                 .child(
-                                    Controls::mono_text(cell.text.clone(), px(12.5))
+                                    text(cell.text.clone())
+                                        .text_size(px(12.5))
+                                        .text_color(Palette::ink)
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .truncate(),
                                 )
                                 .into_element(),
 
-                            Some(FsSortKey::Directory) => {
-                                Controls::mono_text(cell.text.clone(), px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate()
-                                    .into_element()
-                            }
+                            Some(FsSortKey::Directory) => text(cell.text.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Palette::ink)
+                                .truncate()
+                                .into_element(),
 
                             Some(FsSortKey::Type) => text(cell.text.clone())
                                 .text_size(px(12.5))
@@ -120,7 +122,7 @@ impl FileSystemsView {
                                 Controls::capacity_bar(pct, label).into_element()
                             }
 
-                            _ => Controls::mono_text(cell.text.clone(), px(12.5))
+                            _ => Controls::numeric_text(cell.text.clone(), px(12.5))
                                 .text_color(Palette::ink_body)
                                 .truncate()
                                 .into_element(),

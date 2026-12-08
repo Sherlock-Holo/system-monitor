@@ -9,7 +9,7 @@
   - Restrained cool-neutral canvas (`#f6f7f9` light / `#111419` dark) and crisp `1pt` hairline cards (`#ffffff` / `#181c23`) keep high-density telemetry calm during long monitoring sessions.
   - Lively Teal-Emerald primary accent (`#0d9488` light / `#2dd4bf` dark) drives active tabs, switches, sliders, and focus rings; semantic Cobalt (`bar-ok` / `chart-net-rx`), Amber (`warning`), and Coral (`destructive` / `bar-high`) communicate status without clutter; curated 12-color CPU core palette (`cpu-0`..`cpu-11`) distinguishes per-core curves cleanly in both appearances.
 - **Typography & density**:
-  - `Noto Sans CJK SC` / `Noto Sans` for UI copy; `font-mono` (`Cascadia Code` / `JetBrains Mono`) with right-aligned columns for CPU%, memory, PID, network/disk rates, and filesystem capacities so live numeric updates never jitter.
+  - `Noto Sans CJK SC` / `Noto Sans` (`font-sans` from `theme.json`, bound on both `AppShell` and `Controls::modal_dialog` roots) across UI copy, telemetry legends, axis ticks, capacity bars, filesystem devices/directories, and table cells, paired with OpenType `.tabular_nums()` (`tnum`) via `Controls::numeric_text` so live numeric updates stay aligned without jitter; `font-mono` (`Cascadia Code` / `JetBrains Mono` via `Controls::mono_text`) is reserved for process command lines, open-file targets, and keyboard shortcuts.
   - Compact desktop control heights (`28–32pt`), `14–16pt` Lucide-style SVG icons, `28pt` body rows in `DataTable`, concentric radii derived from `theme().radius` (`8pt`).
 - **Pointer, keyboard & accessibility contract**:
   - Default pointer cursor on application controls (`cursor-pointer` reserved for external links).

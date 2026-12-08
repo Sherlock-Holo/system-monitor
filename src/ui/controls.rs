@@ -88,6 +88,14 @@ pub enum LegendSize {
     Lg,
 }
 
+/// 属性键值行数值排版样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvValueStyle {
+    Plain,
+    Tabular,
+    Mono,
+}
+
 /// 徽标语义色调。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -443,10 +451,11 @@ impl Controls {
                     .border_color(Palette::input_border)
                     .text_size(px(13.0))
                     .text_color(Palette::ink)
-                    .text_right();
+                    .text_right()
+                    .tabular_nums();
 
-                match Fonts::mono_stack() {
-                    Some(mono) => s.font_family(mono),
+                match Fonts::sans_stack() {
+                    Some(sans) => s.font_family(sans),
 
                     None => s,
                 }
@@ -717,6 +726,10 @@ impl Controls {
             .p_5()
             .bg(Palette::backdrop);
 
+        if let Some(font_sans) = Fonts::sans_stack() {
+            backdrop = backdrop.font_family(font_sans);
+        }
+
         #[cfg(target_os = "linux")]
         {
             let window = desktop::current_window();
@@ -916,7 +929,7 @@ impl Controls {
                     .justify_center()
                     .pointer_events(PointerEvents::None)
                     .child(
-                        Self::mono_text(text_label, px(11.0))
+                        Self::numeric_text(text_label, px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if clamped >= 56.0 {
                                 Palette::primary_fg
@@ -927,7 +940,21 @@ impl Controls {
             )
     }
 
-    /// 等宽数字文本节点。
+    /// 主题常规无衬线字体 + OpenType 等宽数字（`tabular-nums`）文本节点。
+    pub fn numeric_text(content: impl IntoReactive<SharedString>, size: Points) -> Text {
+        let t = text(content)
+            .text_size(size)
+            .text_color(Palette::ink)
+            .tabular_nums();
+
+        match Fonts::sans_stack() {
+            Some(sans) => t.font_family(sans),
+
+            None => t,
+        }
+    }
+
+    /// 等宽代码/路径/快捷键文本节点。
     pub fn mono_text(content: impl IntoReactive<SharedString>, size: Points) -> Text {
         let t = text(content).text_size(size).text_color(Palette::ink);
 
@@ -1201,12 +1228,14 @@ impl Controls {
     pub fn kv_row(
         key: impl IntoReactive<SharedString>,
         value: impl Fn() -> String + 'static,
-        mono: bool,
+        value_style: KvValueStyle,
     ) -> View {
-        let val = if mono {
-            Self::mono_text(value, px(12.5))
-        } else {
-            text(value).text_size(px(12.5)).text_color(Palette::ink)
+        let val = match value_style {
+            KvValueStyle::Plain => text(value).text_size(px(12.5)).text_color(Palette::ink),
+
+            KvValueStyle::Tabular => Self::numeric_text(value, px(12.5)),
+
+            KvValueStyle::Mono => Self::mono_text(value, px(12.5)),
         };
 
         view()

@@ -216,7 +216,16 @@ impl ProcessesView {
                                 .into_element();
                         }
 
-                        Controls::mono_text(cell.text.clone(), px(12.0))
+                        text(cell.text.clone())
+                            .text_size(px(12.0))
+                            .text_color(Palette::ink_body)
+                            .truncate()
+                            .into_element()
+                    }
+
+                    Some(ProcessSortKey::User | ProcessSortKey::Priority) => {
+                        text(cell.text.clone())
+                            .text_size(px(12.0))
                             .text_color(Palette::ink_body)
                             .truncate()
                             .into_element()
@@ -239,7 +248,7 @@ impl ProcessesView {
                         Controls::badge(cell.text.clone(), move || tone, px(11.0)).into_element()
                     }
 
-                    _ => Controls::mono_text(cell.text.clone(), px(12.0))
+                    _ => Controls::numeric_text(cell.text.clone(), px(12.0))
                         .text_color(Palette::ink_body)
                         .truncate()
                         .into_element(),
@@ -405,7 +414,7 @@ impl ProcessesView {
                 .disabled(move || c_end_dis.selected_process.get().is_none()),
             )
             .child(
-                Controls::mono_text(
+                Controls::numeric_text(
                     move || {
                         let count = rows_data.with(|r| r.len());
                         let filter = c_count.process_filter.get().label();
