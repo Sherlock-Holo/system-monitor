@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=System Monitor
+Name[zh_CN]=系统监视器
+GenericName=System Monitor
+GenericName[zh_CN]=系统监视器
+Comment=View current processes and monitor system state
+Comment[zh_CN]=查看当前进程并监视系统状态
+Icon=io.holo.system_monitor
+Exec=system-monitor
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.holo.system_monitor
+Categories=System;Monitor;
+Keywords=system;monitor;cpu;memory;process;filesystem;network;disk;
+Keywords[zh_CN]=系统;监视器;进程;内存;网络;磁盘;文件系统;
+SingleMainWindow=true
