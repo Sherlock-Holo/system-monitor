@@ -1301,3 +1301,177 @@ fn telemetry_numbers_use_sans_font_with_tabular_nums() {
         .expect("shortcut text Ctrl+R captured");
     assert_eq!(key_family.as_deref(), Some(mono.as_str()));
 }
+
+#[test]
+fn clicking_process_and_filesystem_column_headers_toggles_sort_with_single_chevron() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::MountItem;
+    use nsh_core::tailwind::state;
+
+    let root = Manifest::DATA.root::<WindowedRoot<SeededApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1720.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+    config.environment.reduce_motion = true;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    let tracked_states = Arc::new(Mutex::new(HashMap::new()));
+    let header_ids = Arc::new(Mutex::new(HashMap::new()));
+    let tracked_obs = tracked_states.clone();
+    let ids_obs = header_ids.clone();
+
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(tid) = props.test_id.as_deref()
+                        && tid.starts_with("sort-header-")
+                    {
+                        ids_obs.lock().unwrap().insert(tid.to_owned(), *id);
+                    }
+                }
+
+                MountItem::TrackStates { id, states } => {
+                    tracked_obs.lock().unwrap().insert(*id, *states);
+                }
+
+                _ => {}
+            }
+        }
+    });
+
+    app.first_render().expect("first render");
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("process row visible");
+
+    // 校验表头自定义容器铺满整格全高（34pt 表头减去 1pt 底边线）且注册了 hover + active 状态追踪。
+    let cpu_header_node = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("sort-header-cpu"))
+        .expect("sort-header-cpu layout node");
+    assert!(
+        cpu_header_node.bounds.size.height >= px(33.0)
+            && cpu_header_node.bounds.size.width >= px(78.0),
+        "custom header cell must stretch across full header cell bounds, got {:?}",
+        cpu_header_node.bounds.size
+    );
+
+    let cpu_header_id = header_ids.lock().unwrap()["sort-header-cpu"];
+    let cpu_tracked = tracked_states
+        .lock()
+        .unwrap()
+        .get(&cpu_header_id)
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        cpu_tracked & (state::HOVERED | state::PRESSED) == (state::HOVERED | state::PRESSED),
+        "header cell must track hover and active states, got {cpu_tracked:#x}"
+    );
+
+    let header_chevron_counts = |app: &Headless| -> (usize, usize) {
+        let mut up = 0;
+        let mut down = 0;
+
+        for node in app.screen().layout_nodes() {
+            match node.test_id.as_deref() {
+                Some("sort-chevron-up") => up += 1,
+
+                Some("sort-chevron-down") => down += 1,
+
+                _ => {}
+            }
+        }
+
+        (up, down)
+    };
+
+    let row_y = |app: &Headless, needle: &str| {
+        let id = app.screen().id(needle).expect(needle);
+
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.id == id)
+            .expect(needle)
+            .bounds
+            .origin
+            .y
+    };
+
+    // 1) 初始按 % CPU 降序：表头仅存在 1 个向下单向箭头，且 gnome-shell (12.4%) 排在 electron (2.1%) 之上。
+    assert_eq!(
+        header_chevron_counts(&app),
+        (0, 1),
+        "default CPU descending sort must render exactly one downward chevron"
+    );
+    assert!(row_y(&app, "gnome-shell") < row_y(&app, "electron"));
+
+    // 2) 直接点击 `% CPU` 标签切换为升序：箭头变为朝上，electron 排到 gnome-shell 之上。
+    app.press("% CPU").expect("click % CPU header label");
+    app.wait_for("gnome-shell").expect("rows refreshed");
+    assert_eq!(
+        header_chevron_counts(&app),
+        (1, 0),
+        "clicking % CPU header must flip sort to ascending with single upward chevron"
+    );
+    assert!(row_y(&app, "electron") < row_y(&app, "gnome-shell"));
+
+    // 3) 点击 `名称` 标签按名称升序：仅名称列显示 1 个朝上单向箭头，electron 排在 gnome-shell 之上。
+    app.press("名称").expect("click Name header label");
+    app.wait_for("gnome-shell").expect("rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (1, 0));
+    assert!(row_y(&app, "electron") < row_y(&app, "gnome-shell"));
+
+    // 再次点击 `名称` 切换为降序：箭头翻转为朝下，gnome-shell 回到 electron 之上。
+    app.press("名称").expect("click Name header label again");
+    app.wait_for("gnome-shell").expect("rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (0, 1));
+    assert!(row_y(&app, "gnome-shell") < row_y(&app, "electron"));
+
+    // 4) 点击位于默认隐藏列（用户、状态）之后的可见列 `内存`：验证列索引映射不受隐藏列偏移影响。
+    app.press("内存")
+        .expect("click Memory header after hidden columns");
+    app.wait_for("gnome-shell").expect("rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (0, 1));
+    assert!(row_y(&app, "electron") < row_y(&app, "gnome-shell"));
+
+    app.press("内存")
+        .expect("click Memory header again to flip ascending");
+    app.wait_for("gnome-shell").expect("rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (1, 0));
+    assert!(row_y(&app, "gnome-shell") < row_y(&app, "electron"));
+
+    // 5) 切换到文件系统页，验证同样支持点击列标签切换排序与单向指示箭头。
+    app.press("文件系统(F)").expect("switch to filesystems tab");
+    app.wait_for("/dev/mapper/luks").expect("fs row visible");
+    assert_eq!(
+        header_chevron_counts(&app),
+        (1, 0),
+        "default filesystem Directory ascending sort shows single upward chevron"
+    );
+    assert!(row_y(&app, "/") < row_y(&app, "/boot"));
+
+    app.press("目录")
+        .expect("click Directory header label to flip descending");
+    app.wait_for("/dev/mapper/luks").expect("fs rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (0, 1));
+    assert!(row_y(&app, "/boot") < row_y(&app, "/"));
+
+    // 6) 点击位于默认隐藏列（空闲）之后的可见列 `可用`：验证文件系统页同样映射准确。
+    app.press("可用")
+        .expect("click Available header after hidden Free column");
+    app.wait_for("/dev/mapper/luks").expect("fs rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (0, 1));
+    assert!(row_y(&app, "/") < row_y(&app, "/boot"));
+
+    app.press("可用")
+        .expect("click Available header again to flip ascending");
+    app.wait_for("/dev/mapper/luks").expect("fs rows refreshed");
+    assert_eq!(header_chevron_counts(&app), (1, 0));
+    assert!(row_y(&app, "/boot") < row_y(&app, "/"));
+}

@@ -1,15 +1,12 @@
 //! 文件系统挂载点视图（对齐最新 GNOME System Monitor 风格与首选项）。
 
-use nsh_base::{
-    DataTableAlign, DataTableCell, DataTableColumn, DataTableRows, DataTableSelection,
-    DataTableSort, DataTableSortDirection,
-};
+use nsh_base::{DataTableAlign, DataTableCell, DataTableColumn, DataTableRows, DataTableSelection};
 use nsh_core::prelude::*;
 
 use super::controls::Controls;
 use super::icons::IconKind;
 use super::palette::Palette;
-use crate::state::{AppController, SortSpec};
+use crate::state::AppController;
 use crate::sys::{FilesystemEntry, FsColumnsConfig, FsSortKey, TelemetryFormat};
 
 /// 文件系统主视图。
@@ -26,7 +23,7 @@ impl FileSystemsView {
         let ctrl_cols = controller.clone();
         let ctrl_table = controller.clone();
         let ctrl_sort = controller.clone();
-        let ctrl_sel = controller.clone();
+        let ctrl_sel = controller;
 
         let columns =
             computed(move || ctrl_cols.prefs.with(|p| Self::build_columns(&p.fs_columns)));
@@ -37,20 +34,6 @@ impl FileSystemsView {
             rows_data.with(|list| Self::build_rows(list, iec))
         });
 
-        let sort_prop = computed(move || {
-            ctrl_sort.fs_sort.get().map(|s| {
-                let mut sort = DataTableSort::default();
-                sort.key = SharedString::from(s.key.as_key());
-                sort.direction = if s.ascending {
-                    DataTableSortDirection::Ascending
-                } else {
-                    DataTableSortDirection::Descending
-                };
-
-                sort
-            })
-        });
-
         view()
             .flex_1()
             .min_h(px(0.0))
@@ -59,13 +42,11 @@ impl FileSystemsView {
             .p_3()
             .gap_2()
             .child(
-                Controls::styled_data_table("文件系统列表")
+                Controls::sortable_data_table("文件系统列表", columns, ctrl_sort.fs_sort)
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .columns(columns)
                     .data(table_rows)
-                    .sort(sort_prop)
                     .empty(
                         view()
                             .flex_col()
@@ -137,16 +118,6 @@ impl FileSystemsView {
                             .map(|fs| fs.mount_point.to_string_lossy().into_owned());
 
                         ctrl_sel.selected_fs_mount.set(picked);
-                    })
-                    .on_sort_change(move |next: &Option<DataTableSort>| {
-                        let mapped = next.as_ref().and_then(|s| {
-                            FsSortKey::from_key(s.key.as_ref()).map(|key| SortSpec {
-                                key,
-                                ascending: s.direction == DataTableSortDirection::Ascending,
-                            })
-                        });
-
-                        controller.fs_sort.set(mapped);
                     }),
             )
     }
@@ -163,7 +134,7 @@ impl FileSystemsView {
         c.title = Some(SharedString::from(title.to_owned()));
         c.width = Some(px(width));
         c.align = align;
-        c.sortable = true;
+        c.sortable = false;
         c.hidden = hidden;
 
         c

@@ -77,6 +77,15 @@ impl ProcessFilter {
     }
 }
 
+/// 表格列排序键契约（统一键名序列化与首次点击默认排序方向）。
+pub trait TableSortKey: Copy + Eq + 'static {
+    fn as_key(self) -> &'static str;
+
+    fn from_key(key: &str) -> Option<Self>;
+
+    fn default_ascending(self) -> bool;
+}
+
 /// 进程列表列标识与排序字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProcessSortKey {
@@ -161,6 +170,27 @@ impl ProcessSortKey {
 
             _ => None,
         }
+    }
+
+    pub fn default_ascending(self) -> bool {
+        matches!(
+            self,
+            Self::Name | Self::Pid | Self::User | Self::State | Self::Priority
+        )
+    }
+}
+
+impl TableSortKey for ProcessSortKey {
+    fn as_key(self) -> &'static str {
+        Self::as_key(self)
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::from_key(key)
+    }
+
+    fn default_ascending(self) -> bool {
+        Self::default_ascending(self)
     }
 }
 
@@ -260,6 +290,24 @@ impl FsSortKey {
 
             _ => None,
         }
+    }
+
+    pub fn default_ascending(self) -> bool {
+        matches!(self, Self::Device | Self::Directory | Self::Type)
+    }
+}
+
+impl TableSortKey for FsSortKey {
+    fn as_key(self) -> &'static str {
+        Self::as_key(self)
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::from_key(key)
+    }
+
+    fn default_ascending(self) -> bool {
+        Self::default_ascending(self)
     }
 }
 

@@ -5,7 +5,7 @@
 
 use nsh_base::{
     ContextMenuEvents, DataTableAlign, DataTableCell, DataTableColumn, DataTableContextMenu,
-    DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection, DataTableTarget,
+    DataTableRows, DataTableSelection, DataTableTarget,
 };
 use nsh_core::prelude::*;
 
@@ -13,7 +13,7 @@ use super::controls::{BadgeTone, ButtonSize, ButtonVariant, Controls};
 use super::icons::IconKind;
 use super::motion::MotionTokens;
 use super::palette::Palette;
-use crate::state::{ActiveDialog, AppController, SortSpec};
+use crate::state::{ActiveDialog, AppController};
 use crate::sys::{
     ProcessColumnsConfig, ProcessIdentity, ProcessRowItem, ProcessSignal, ProcessSortKey,
     ProcessState, TelemetryFormat,
@@ -118,7 +118,7 @@ impl ProcessesView {
         let ctrl_double = controller.clone();
         let ctrl_render = controller.clone();
         let ctrl_menu = controller.clone();
-        let ctrl_sel_prop = controller.clone();
+        let ctrl_sel_prop = controller;
 
         let columns = computed(move || {
             ctrl_cols
@@ -130,20 +130,6 @@ impl ProcessesView {
             let iec = ctrl_table.prefs.with(|p| p.processes_iec);
 
             rows_data.with(|list| Self::build_table_rows(list, iec))
-        });
-
-        let sort_prop = computed(move || {
-            ctrl_sort.process_sort.get().map(|s| {
-                let mut sort = DataTableSort::default();
-                sort.key = SharedString::from(s.key.as_key());
-                sort.direction = if s.ascending {
-                    DataTableSortDirection::Ascending
-                } else {
-                    DataTableSortDirection::Descending
-                };
-
-                sort
-            })
         });
 
         let selection_prop = computed(move || {
@@ -158,13 +144,11 @@ impl ProcessesView {
             Some(sel)
         });
 
-        let table = Controls::styled_data_table("进程列表")
+        let table = Controls::sortable_data_table("进程列表", columns, ctrl_sort.process_sort)
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .columns(columns)
             .data(table_rows)
-            .sort(sort_prop)
             .selection(selection_prop)
             .empty(
                 view()
@@ -278,16 +262,6 @@ impl ProcessesView {
                         .active_dialog
                         .set(Some(ActiveDialog::ProcessProperties(id)));
                 }
-            })
-            .on_sort_change(move |next: &Option<DataTableSort>| {
-                let mapped = next.as_ref().and_then(|s| {
-                    ProcessSortKey::from_key(s.key.as_ref()).map(|key| SortSpec {
-                        key,
-                        ascending: s.direction == DataTableSortDirection::Ascending,
-                    })
-                });
-
-                controller.process_sort.set(mapped);
             })
             .on_context_menu(move |ev: &DataTableContextMenu| {
                 if let Some(row) = ev.row
@@ -457,7 +431,7 @@ impl ProcessesView {
         c.title = Some(SharedString::from(title.to_owned()));
         c.width = Some(px(width));
         c.align = align;
-        c.sortable = true;
+        c.sortable = false;
         c.hidden = hidden;
 
         c

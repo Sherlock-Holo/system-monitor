@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    self, ButtonElement, ContextMenuElement, DataTableElement, DataTableStyles, MenuElement,
-    MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement, SliderValue,
-    SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
+    self, ButtonElement, ContextMenuElement, DataTableAlign, DataTableColumn, DataTableColumnPress,
+    DataTableElement, DataTableHeaderCell, DataTableSort, DataTableSortDirection, DataTableStyles,
+    MenuElement, MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement,
+    SliderValue, SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
 };
 use nsh_core::ModalAnimation;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,8 @@ use super::fonts::Fonts;
 use super::icons::IconKind;
 use super::motion::MotionTokens;
 use super::palette::Palette;
+use crate::state::SortSpec;
+use crate::sys::TableSortKey;
 
 /// 按钮语义变体。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -780,8 +783,51 @@ impl Controls {
             )
     }
 
-    /// 样式化虚拟化数据表格（封装 `nsh_base::data_table`）。
-    pub fn styled_data_table(accessibility_label: &'static str) -> DataTableElement {
+    /// 样式化虚拟化数据表格（封装 `nsh_base::data_table`，内部闭环排序绑定、整格表头点击切换与单向指示箭头）。
+    pub fn sortable_data_table<K: TableSortKey>(
+        accessibility_label: &'static str,
+        columns: Memo<Vec<DataTableColumn>>,
+        sort_signal: Signal<Option<SortSpec<K>>>,
+    ) -> DataTableElement {
+        // 自定义表头关闭了 `nsh_base` 内置 `sort_button`（20pt），需通过 `fit_padding`
+        // 补足表头左右内边距（20pt）+ 单向箭头（13pt）+ 间距（4pt）+ 呼吸余量（3pt），
+        // 防止双击列分割线自适应列宽时截断表头文字或挤占排序箭头。
+        const HEADER_FIT_PADDING: f32 = 40.0;
+
+        let table_columns = computed(move || {
+            columns.with(|cols| {
+                cols.iter()
+                    .cloned()
+                    .map(|mut col| {
+                        col.sortable = false;
+
+                        let min_pad = px(HEADER_FIT_PADDING);
+                        col.fit_padding = Some(match col.fit_padding {
+                            Some(existing) if existing > min_pad => existing,
+
+                            _ => min_pad,
+                        });
+
+                        col
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+
+        let sort_prop = computed(move || {
+            sort_signal.get().map(|s| {
+                let mut sort = DataTableSort::default();
+                sort.key = SharedString::from(s.key.as_key());
+                sort.direction = if s.ascending {
+                    DataTableSortDirection::Ascending
+                } else {
+                    DataTableSortDirection::Descending
+                };
+
+                sort
+            })
+        });
+
         let mut styles = DataTableStyles::default();
         styles.root = Some(PartStyle(
             StyleRefinement::default()
@@ -801,7 +847,7 @@ impl Controls {
         ));
         styles.header_cell = Some(PartStyle(
             StyleRefinement::default()
-                .px_2p5()
+                .items_stretch()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(Palette::ink_muted)
@@ -814,16 +860,6 @@ impl Controls {
         ));
         styles.header_cell_selected = Some(PartStyle(
             StyleRefinement::default().bg(Palette::active_item).into(),
-        ));
-        styles.sort_ascending = Some(PartStyle(
-            StyleRefinement::default()
-                .text_color(Palette::primary)
-                .into(),
-        ));
-        styles.sort_descending = Some(PartStyle(
-            StyleRefinement::default()
-                .text_color(Palette::primary)
-                .into(),
         ));
         styles.resize_handle = Some(PartStyle(
             StyleRefinement::default()
@@ -878,6 +914,91 @@ impl Controls {
             .header_height(Some(px(34.0)))
             .stripe(true)
             .column_selectable(false)
+            .columns(table_columns)
+            .sort(sort_prop)
+            .render_header_cell(move |cell: &DataTableHeaderCell| {
+                let align = table_columns.with_untracked(|cols| {
+                    cols.iter()
+                        .find(|c| c.key == cell.key)
+                        .map_or(DataTableAlign::Start, |c| c.align)
+                });
+
+                let is_sorted = cell.sort.is_some();
+
+                let mut label = text(cell.title.clone())
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_sorted {
+                        Palette::primary
+                    } else {
+                        Palette::ink_muted
+                    })
+                    .truncate();
+
+                if align == DataTableAlign::Start {
+                    label = label.flex_1();
+                }
+
+                let mut row = view()
+                    .test_id(&format!("sort-header-{}", cell.key))
+                    .w_full()
+                    .h_full()
+                    .px_2p5()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .hover(|s| s.bg(Palette::active_item))
+                    .active(|s| s.bg(Palette::border))
+                    .transition_colors()
+                    .duration(move || MotionTokens::duration_ms(MotionTokens::INSTANT_MS))
+                    .ease_out()
+                    .map(|v| match align {
+                        DataTableAlign::Start => v.justify_start(),
+
+                        DataTableAlign::Center => v.justify_center(),
+
+                        DataTableAlign::End => v.justify_end(),
+                    })
+                    .child(label);
+
+                if let Some(dir) = cell.sort {
+                    let (tid, icon) = match dir {
+                        DataTableSortDirection::Ascending => {
+                            ("sort-chevron-up", IconKind::ChevronUp)
+                        }
+
+                        DataTableSortDirection::Descending => {
+                            ("sort-chevron-down", IconKind::ChevronDown)
+                        }
+                    };
+
+                    row = row.child(icon.render(px(13.0), Palette::primary).test_id(tid));
+                }
+
+                row
+            })
+            .on_column_press(move |ev: &DataTableColumnPress| {
+                let Some(key) = table_columns.with_untracked(|cols| {
+                    cols.get(ev.column as usize)
+                        .and_then(|c| K::from_key(c.key.as_ref()))
+                }) else {
+                    return;
+                };
+
+                sort_signal.update(|current| {
+                    let next_asc = match *current {
+                        Some(spec) if spec.key == key => !spec.ascending,
+
+                        _ => key.default_ascending(),
+                    };
+
+                    *current = Some(SortSpec {
+                        key,
+                        ascending: next_asc,
+                    });
+                });
+            })
             .styles(styles);
 
         match Fonts::sans_stack() {
