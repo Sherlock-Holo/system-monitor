@@ -11,7 +11,10 @@ use super::controls::{ButtonSize, ButtonVariant, Controls, KvValueStyle};
 use super::icons::IconKind;
 use super::palette::Palette;
 use crate::state::{ActiveDialog, AppController, PreferencesTab, ThemeMode};
-use crate::sys::{ProcessEntry, ProcessIdentity, ProcessSignal, TelemetryFormat};
+use crate::sys::{
+    CpuAffinity, ProcessDetails, ProcessEntry, ProcessIdentity, ProcessSignal, SystemClock,
+    TelemetryFormat,
+};
 
 /// 弹窗宿主。
 pub struct DialogHost;
@@ -39,7 +42,22 @@ impl DialogHost {
 
                 Some(ActiveDialog::ConfirmSignal { .. }) => SharedString::from("确认进程操作"),
 
-                Some(ActiveDialog::ProcessProperties(_)) => SharedString::from("进程属性"),
+                Some(ActiveDialog::ProcessProperties(id)) => c_label
+                    .processes
+                    .with(|list| {
+                        list.iter()
+                            .find(|p| p.identity() == id)
+                            .map(|p| SharedString::from(p.name.clone()))
+                    })
+                    .unwrap_or_else(|| SharedString::from("进程属性")),
+
+                Some(ActiveDialog::MemoryMaps(_)) => SharedString::from("内存映射"),
+
+                Some(ActiveDialog::OpenFiles(_)) => SharedString::from("打开的文件"),
+
+                Some(ActiveDialog::SetAffinity(_)) => SharedString::from("设置亲和性"),
+
+                Some(ActiveDialog::SetPriority(_)) => SharedString::from("自定义优先级"),
 
                 Some(ActiveDialog::SearchOpenFiles) => SharedString::from("搜索打开的文件"),
 
@@ -64,6 +82,8 @@ impl DialogHost {
                     px(560.0)
                 }
 
+                Some(ActiveDialog::MemoryMaps(_)) | Some(ActiveDialog::OpenFiles(_)) => px(660.0),
+
                 _ => px(460.0),
             },
             move || c_cancel.active_dialog.set(None),
@@ -85,6 +105,14 @@ impl DialogHost {
                 }
 
                 Some(ActiveDialog::ProcessProperties(id)) => format!("prop:{}", id.pid),
+
+                Some(ActiveDialog::MemoryMaps(id)) => format!("maps:{}", id.pid),
+
+                Some(ActiveDialog::OpenFiles(id)) => format!("files:{}", id.pid),
+
+                Some(ActiveDialog::SetAffinity(id)) => format!("affinity:{}", id.pid),
+
+                Some(ActiveDialog::SetPriority(id)) => format!("priority:{}", id.pid),
 
                 Some(ActiveDialog::SearchOpenFiles) => "open-files".to_owned(),
 
@@ -115,6 +143,22 @@ impl DialogHost {
                     Self::properties_dialog(controller.clone(), id).into_element()
                 }
 
+                Some(ActiveDialog::MemoryMaps(id)) => {
+                    Self::memory_maps_dialog(controller.clone(), id).into_element()
+                }
+
+                Some(ActiveDialog::OpenFiles(id)) => {
+                    Self::open_files_dialog(controller.clone(), id).into_element()
+                }
+
+                Some(ActiveDialog::SetAffinity(id)) => {
+                    Self::set_affinity_dialog(controller.clone(), id).into_element()
+                }
+
+                Some(ActiveDialog::SetPriority(id)) => {
+                    Self::set_priority_dialog(controller.clone(), id).into_element()
+                }
+
                 Some(ActiveDialog::SearchOpenFiles) => {
                     Self::search_open_files_dialog(controller.clone()).into_element()
                 }
@@ -132,7 +176,7 @@ impl DialogHost {
 
     fn dialog_header(
         controller: AppController,
-        title: &'static str,
+        title: impl IntoReactive<SharedString>,
         center_tabs: Option<AnyElement>,
     ) -> impl IntoElement {
         let close_btn = Controls::icon_button(
@@ -726,6 +770,24 @@ impl DialogHost {
     }
 
     fn properties_dialog(controller: AppController, identity: ProcessIdentity) -> impl IntoElement {
+        // 重字段（`smaps` / `attr/current` / `wchan` / `cgroup`）按需读取一次，
+        // 不进周期采样；对话框打开即异步加载，未到达前显示占位符。
+        let details = controller.process_details;
+        let loading = controller.dialog_loading;
+
+        let heading = computed({
+            let controller = controller.clone();
+
+            move || {
+                controller.processes.with(|list| {
+                    list.iter().find(|p| p.identity() == identity).map_or_else(
+                        || SharedString::from("进程属性"),
+                        |p| SharedString::from(p.name.clone()),
+                    )
+                })
+            }
+        });
+
         let entry = computed({
             let controller = controller.clone();
             move || {
@@ -740,120 +802,661 @@ impl DialogHost {
         });
         let c_close = controller.clone();
         let c_iec = controller.clone();
+        let c_term = controller.clone();
+        let c_kill = controller.clone();
 
-        let field = move |extract: fn(&ProcessEntry, bool) -> String| {
+        let field = {
             let c_iec = c_iec.clone();
-            move || {
-                let iec = c_iec.prefs.with(|p| p.processes_iec);
-                entry.with(|opt| {
-                    opt.as_ref()
-                        .map(|p| extract(p, iec))
-                        .unwrap_or_else(|| "已退出".to_owned())
-                })
+
+            move |extract: fn(&ProcessEntry, bool) -> String| {
+                let c_iec = c_iec.clone();
+
+                move || {
+                    let iec = c_iec.prefs.with(|p| p.processes_iec);
+
+                    entry.with(|opt| {
+                        opt.as_ref()
+                            .map(|p| extract(p, iec))
+                            .unwrap_or_else(|| "已退出".to_owned())
+                    })
+                }
+            }
+        };
+
+        let detail_field = {
+            let c_iec = c_iec.clone();
+
+            move |extract: fn(&ProcessDetails, bool) -> String| {
+                let c_iec = c_iec.clone();
+
+                move || {
+                    let iec = c_iec.prefs.with(|p| p.processes_iec);
+
+                    if loading.get() && details.with(|d| *d == ProcessDetails::default()) {
+                        return "正在读取…".to_owned();
+                    }
+
+                    details.with(|d| extract(d, iec))
+                }
             }
         };
 
         view()
             .w_full()
             .flex_col()
-            .child(Self::dialog_header(controller, "进程属性", None))
+            .child(Self::dialog_header(controller.clone(), heading, None))
+            .child(
+                scroll().w_full().h(px(360.0)).p_4().child(
+                    when(
+                        move || entry.with(Option::is_some),
+                        move || {
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap_4()
+                                .child(Controls::property_section(
+                                    "详细信息",
+                                    vec![
+                                        Controls::kv_row(
+                                            "进程 ID",
+                                            field(|p, _| p.pid.to_string()),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "用户",
+                                            field(|p, _| format!("{} ({})", p.user, p.uid)),
+                                            KvValueStyle::Plain,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "父进程 ID",
+                                            field(|p, _| p.ppid.to_string()),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                    ],
+                                ))
+                                .child(Controls::property_section(
+                                    "状态",
+                                    vec![
+                                        Controls::kv_row(
+                                            "开始于",
+                                            field(|p, _| {
+                                                TelemetryFormat::started_at(p.started_at_unix)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "优先级",
+                                            field(|p, _| p.priority_description()),
+                                            KvValueStyle::Plain,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "状态",
+                                            field(|p, _| p.state.label().to_owned()),
+                                            KvValueStyle::Plain,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "线程数",
+                                            field(|p, _| p.threads.to_string()),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                    ],
+                                ))
+                                .child(Controls::property_section(
+                                    "使用情况",
+                                    vec![
+                                        Controls::kv_row(
+                                            "CPU",
+                                            field(|p, _| format!("{:.2}%", p.cpu_percent)),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "内存",
+                                            field(|p, iec| {
+                                                TelemetryFormat::bytes(p.memory_bytes, iec)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "CPU 时间",
+                                            field(|p, _| {
+                                                TelemetryFormat::cpu_time(
+                                                    p.cpu_time_ticks,
+                                                    SystemClock::clk_tck(),
+                                                )
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "虚拟内存",
+                                            field(|p, iec| {
+                                                TelemetryFormat::bytes(p.virtual_bytes, iec)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "常驻内存",
+                                            field(|p, iec| {
+                                                TelemetryFormat::bytes(p.resident_bytes, iec)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "可写内存",
+                                            detail_field(|d, iec| {
+                                                TelemetryFormat::bytes(d.writable_bytes, iec)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                        Controls::kv_row(
+                                            "共享内存",
+                                            field(|p, iec| {
+                                                TelemetryFormat::bytes(p.shared_bytes, iec)
+                                            }),
+                                            KvValueStyle::Tabular,
+                                        )
+                                        .into_element(),
+                                    ],
+                                ))
+                                .child(Controls::property_section(
+                                    "进程信息",
+                                    vec![
+                                        view()
+                                            .w_full()
+                                            .child(Controls::kv_block(
+                                                "安全上下文",
+                                                detail_field(|d, _| {
+                                                    if d.security_context.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        d.security_context.clone()
+                                                    }
+                                                }),
+                                                KvValueStyle::Plain,
+                                            ))
+                                            .into_element(),
+                                        view()
+                                            .w_full()
+                                            .child(Controls::kv_block(
+                                                "命令行",
+                                                field(|p, _| {
+                                                    if p.cmdline.is_empty() {
+                                                        p.name.clone()
+                                                    } else {
+                                                        p.cmdline.clone()
+                                                    }
+                                                }),
+                                                KvValueStyle::Mono,
+                                            ))
+                                            .into_element(),
+                                        view()
+                                            .w_full()
+                                            .child(Controls::kv_block(
+                                                "等候频道",
+                                                detail_field(|d, _| {
+                                                    if d.wait_channel.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        d.wait_channel.clone()
+                                                    }
+                                                }),
+                                                KvValueStyle::Mono,
+                                            ))
+                                            .into_element(),
+                                        view()
+                                            .w_full()
+                                            .child(Controls::kv_block(
+                                                "控制组",
+                                                detail_field(|d, _| {
+                                                    if d.cgroup.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        d.cgroup.clone()
+                                                    }
+                                                }),
+                                                KvValueStyle::Mono,
+                                            ))
+                                            .into_element(),
+                                    ],
+                                ))
+                        },
+                    )
+                    .otherwise(|| {
+                        text("该进程已退出。")
+                            .text_size(px(13.0))
+                            .text_color(Palette::ink_muted)
+                    }),
+                ),
+            )
+            .child(Controls::dialog_footer(
+                None,
+                vec![
+                    Controls::action_button(
+                        "结束进程…",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_term.request_process_signal(identity, ProcessSignal::Term),
+                    )
+                    .into_element(),
+                    Controls::action_button(
+                        "强制停止…",
+                        ButtonVariant::Danger,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_kill.request_process_signal(identity, ProcessSignal::Kill),
+                    )
+                    .into_element(),
+                    Controls::action_button(
+                        "关闭",
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_close.active_dialog.set(None),
+                    )
+                    .into_element(),
+                ],
+            ))
+    }
+
+    /// 内存映射弹窗：`/proc/<pid>/maps` 的段表（起始/结束地址、权限、长度、路径）。
+    fn memory_maps_dialog(
+        controller: AppController,
+        identity: ProcessIdentity,
+    ) -> impl IntoElement {
+        let maps = controller.memory_maps;
+        let loading = controller.dialog_loading;
+        let c_iec = controller.clone();
+        let c_close = controller.clone();
+
+        view()
+            .w_full()
+            .h(px(520.0))
+            .flex_col()
+            .child(Self::dialog_header(controller, "内存映射", None))
+            .child(
+                view().w_full().px_4().pt_3().child(
+                    Controls::numeric_text(
+                        move || {
+                            let total = maps.with(Vec::len);
+
+                            if loading.get() && total == 0 {
+                                format!("PID {} · 正在读取…", identity.pid)
+                            } else {
+                                format!("PID {} · {total} 条映射", identity.pid)
+                            }
+                        },
+                        px(12.0),
+                    )
+                    .text_color(Palette::ink_muted),
+                ),
+            )
+            .child(
+                virtual_list(
+                    move || maps.with(Vec::len),
+                    move |at| {
+                        let map = maps.with(|list| list.get(at.index()).cloned());
+
+                        match map {
+                            Some(map) => {
+                                let range = format!("{}–{}", map.start_hex(), map.end_hex());
+
+                                let label = if map.path.is_empty() {
+                                    "[匿名]".to_owned()
+                                } else {
+                                    map.path.clone()
+                                };
+
+                                view()
+                                    .w_full()
+                                    .h(px(24.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_4()
+                                    .child(
+                                        Controls::mono_text(range, px(11.5))
+                                            .flex_shrink_0()
+                                            .text_color(Palette::ink_muted),
+                                    )
+                                    .child(
+                                        Controls::mono_text(map.perms.clone(), px(11.5))
+                                            .w(px(48.0))
+                                            .flex_shrink_0()
+                                            .text_color(Palette::primary),
+                                    )
+                                    .child(
+                                        Controls::numeric_text(
+                                            TelemetryFormat::bytes(
+                                                map.size_bytes(),
+                                                c_iec.prefs.with(|p| p.processes_iec),
+                                            ),
+                                            px(11.5),
+                                        )
+                                        .w(px(72.0))
+                                        .flex_shrink_0()
+                                        .text_color(Palette::ink_muted),
+                                    )
+                                    .child(
+                                        Controls::mono_text(label, px(11.5))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate(),
+                                    )
+                                    .into_element()
+                            }
+
+                            None => view().h(px(24.0)).into_element(),
+                        }
+                    },
+                )
+                .flex_1()
+                .min_h(px(0.0))
+                .estimated_item_size(px(24.0))
+                .empty(when(
+                    move || !loading.get(),
+                    move || {
+                        view().py_8().items_center().child(
+                            text("没有可显示的内存映射（进程可能已退出或权限不足）")
+                                .text_size(px(12.5))
+                                .text_color(Palette::ink_muted),
+                        )
+                    },
+                )),
+            )
+            .child(Controls::dialog_footer(
+                None,
+                vec![
+                    Controls::action_button(
+                        "关闭",
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_close.active_dialog.set(None),
+                    )
+                    .into_element(),
+                ],
+            ))
+    }
+
+    /// 打开的文件弹窗：进程持有的文件描述符与目标路径。
+    fn open_files_dialog(controller: AppController, identity: ProcessIdentity) -> impl IntoElement {
+        let files = controller.process_open_files;
+        let loading = controller.dialog_loading;
+        let c_close = controller.clone();
+
+        view()
+            .w_full()
+            .h(px(520.0))
+            .flex_col()
+            .child(Self::dialog_header(controller, "打开的文件", None))
+            .child(
+                view().w_full().px_4().pt_3().child(
+                    Controls::numeric_text(
+                        move || {
+                            let total = files.with(Vec::len);
+
+                            if loading.get() && total == 0 {
+                                format!("PID {} · 正在读取…", identity.pid)
+                            } else {
+                                format!("PID {} · {total} 个已打开的文件", identity.pid)
+                            }
+                        },
+                        px(12.0),
+                    )
+                    .text_color(Palette::ink_muted),
+                ),
+            )
+            .child(
+                virtual_list(
+                    move || files.with(Vec::len),
+                    move |at| {
+                        let file = files.with(|list| list.get(at.index()).cloned());
+
+                        match file {
+                            Some(file) => view()
+                                .w_full()
+                                .h(px(24.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .px_4()
+                                .child(
+                                    Controls::mono_text(format!("[{}]", file.fd), px(11.5))
+                                        .w(px(48.0))
+                                        .flex_shrink_0()
+                                        .text_color(Palette::primary),
+                                )
+                                .child(
+                                    Controls::mono_text(file.target.clone(), px(11.5))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate(),
+                                )
+                                .into_element(),
+
+                            None => view().h(px(24.0)).into_element(),
+                        }
+                    },
+                )
+                .flex_1()
+                .min_h(px(0.0))
+                .estimated_item_size(px(24.0))
+                .empty(when(
+                    move || !loading.get(),
+                    move || {
+                        view().py_8().items_center().child(
+                            text("没有可显示的文件（进程可能已退出或权限不足）")
+                                .text_size(px(12.5))
+                                .text_color(Palette::ink_muted),
+                        )
+                    },
+                )),
+            )
+            .child(Controls::dialog_footer(
+                None,
+                vec![
+                    Controls::action_button(
+                        "关闭",
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_close.active_dialog.set(None),
+                    )
+                    .into_element(),
+                ],
+            ))
+    }
+
+    /// 设置亲和性弹窗：为每个 CPU 核心提供复选行。
+    fn set_affinity_dialog(
+        controller: AppController,
+        identity: ProcessIdentity,
+    ) -> impl IntoElement {
+        let affinity = controller.cpu_affinity;
+        let loading = controller.dialog_loading;
+        let c_toggle = controller.clone();
+        let c_apply = controller.clone();
+        let c_cancel = controller.clone();
+
+        view()
+            .w_full()
+            .h(px(520.0))
+            .flex_col()
+            .child(Self::dialog_header(controller.clone(), "设置亲和性", None))
+            .child(
+                view()
+                    .w_full()
+                    .px_4()
+                    .pt_3()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        text("选择该进程允许运行的 CPU 核心（至少保留一个）。")
+                            .text_size(px(12.5))
+                            .text_color(Palette::ink_muted),
+                    )
+                    .child(
+                        Controls::numeric_text(
+                            move || {
+                                if loading.get() && affinity.with(|a| !a.is_known()) {
+                                    return format!("PID {} · 正在读取…", identity.pid);
+                                }
+
+                                if let Some(error) = affinity.with(|a| a.error.clone()) {
+                                    return format!("PID {} · {error}", identity.pid);
+                                }
+
+                                if affinity.with(CpuAffinity::selects_all) {
+                                    let total = affinity.with(|a| a.available.len());
+
+                                    return format!("PID {} · 全部 {total} 个核心", identity.pid);
+                                }
+
+                                let (selected, total) =
+                                    affinity.with(|a| (a.selected.len(), a.available.len()));
+
+                                format!("PID {} · 已选 {selected}/{total} 个核心", identity.pid)
+                            },
+                            px(12.0),
+                        )
+                        .text_color(Palette::ink_muted),
+                    ),
+            )
+            .child(
+                scroll().w_full().flex_1().min_h(px(0.0)).p_4().child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .child(when(
+                            move || !loading.get() && !affinity.with(CpuAffinity::is_known),
+                            move || {
+                                view().w_full().py_8().items_center().child(
+                                    text("无法读取该进程的 CPU 亲和性（进程可能已退出或权限不足）")
+                                        .text_size(px(12.5))
+                                        .text_color(Palette::ink_muted),
+                                )
+                            },
+                        ))
+                        .child(each(
+                            move || affinity.with(|a| a.available.clone()),
+                            |core| *core,
+                            move |core, _| {
+                                let core = core.get_untracked();
+                                let c_toggle = c_toggle.clone();
+
+                                Controls::checkbox_row(
+                                    format!("CPU {core}"),
+                                    move || affinity.with(|a| a.selected.contains(&core)),
+                                    move || affinity.with(CpuAffinity::is_known),
+                                    move |_| c_toggle.toggle_affinity_core(core),
+                                )
+                            },
+                        )),
+                ),
+            )
+            .child(Controls::dialog_footer(
+                None,
+                vec![
+                    Controls::action_button(
+                        "取消",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_cancel.active_dialog.set(None),
+                    )
+                    .into_element(),
+                    Controls::action_button(
+                        "应用",
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_apply.apply_cpu_affinity(identity),
+                    )
+                    .disabled(move || !affinity.with(CpuAffinity::is_known))
+                    .into_element(),
+                ],
+            ))
+    }
+
+    /// 自定义优先级弹窗（GNOME 的「自定义…」项）：输入 -20..19 之间的 nice 值。
+    fn set_priority_dialog(
+        controller: AppController,
+        identity: ProcessIdentity,
+    ) -> impl IntoElement {
+        let c_get = controller.clone();
+        let c_set = controller.clone();
+        let c_apply = controller.clone();
+        let c_cancel = controller.clone();
+
+        view()
+            .w_full()
+            .flex_col()
+            .child(Self::dialog_header(
+                controller.clone(),
+                "自定义优先级",
+                None,
+            ))
             .child(
                 view()
                     .w_full()
                     .p_4()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(
-                        when(
-                            move || entry.with(Option::is_some),
-                            move || {
-                                view()
-                                    .w_full()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(Controls::kv_row(
-                                        "进程名称",
-                                        field(|p, _| p.name.clone()),
-                                        KvValueStyle::Plain,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "PID",
-                                        field(|p, _| p.pid.to_string()),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "父进程 PPID",
-                                        field(|p, _| p.ppid.to_string()),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "用户",
-                                        field(|p, _| p.user.clone()),
-                                        KvValueStyle::Plain,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "状态",
-                                        field(|p, _| p.state.label().to_owned()),
-                                        KvValueStyle::Plain,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "线程数",
-                                        field(|p, _| p.threads.to_string()),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "CPU 占用",
-                                        field(|p, _| format!("{:.1}%", p.cpu_percent)),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "内存",
-                                        field(|p, iec| TelemetryFormat::bytes(p.memory_bytes, iec)),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "常驻内存",
-                                        field(|p, iec| {
-                                            TelemetryFormat::bytes(p.resident_bytes, iec)
-                                        }),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "虚拟内存",
-                                        field(|p, iec| {
-                                            TelemetryFormat::bytes(p.virtual_bytes, iec)
-                                        }),
-                                        KvValueStyle::Tabular,
-                                    ))
-                                    .child(Controls::kv_row(
-                                        "命令行",
-                                        field(|p, _| {
-                                            if p.cmdline.is_empty() {
-                                                p.name.clone()
-                                            } else {
-                                                p.cmdline.clone()
-                                            }
-                                        }),
-                                        KvValueStyle::Mono,
-                                    ))
-                            },
-                        )
-                        .otherwise(|| {
-                            text("该进程已退出。")
-                                .text_size(px(13.0))
-                                .text_color(Palette::ink_muted)
-                        }),
+                        text("nice 值范围 -20（最高）到 19（最低）；提高优先级需要更高权限。")
+                            .text_size(px(12.5))
+                            .text_color(Palette::ink_muted),
                     )
-                    .child(view().w_full().flex_row().justify_end().pt_2().child(
-                        Controls::action_button(
-                            "关闭",
-                            ButtonVariant::Primary,
-                            ButtonSize::Sm,
-                            px(13.0),
-                            move || c_close.active_dialog.set(None),
-                        ),
-                    )),
+                    .child(
+                        Controls::preference_row(
+                            "优先级数值",
+                            None,
+                            Controls::step_number_input(
+                                "nice 值",
+                                -20.0,
+                                19.0,
+                                1.0,
+                                move || Some(c_get.custom_nice.get()),
+                                move |v| c_set.custom_nice.set(v),
+                            ),
+                        )
+                        .px_0(),
+                    ),
             )
+            .child(Controls::dialog_footer(
+                None,
+                vec![
+                    Controls::action_button(
+                        "取消",
+                        ButtonVariant::Secondary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_cancel.active_dialog.set(None),
+                    )
+                    .into_element(),
+                    Controls::action_button(
+                        "应用",
+                        ButtonVariant::Primary,
+                        ButtonSize::Sm,
+                        px(13.0),
+                        move || c_apply.apply_custom_priority(identity),
+                    )
+                    .into_element(),
+                ],
+            ))
     }
 
     fn search_open_files_dialog(controller: AppController) -> impl IntoElement {
@@ -965,6 +1568,10 @@ impl DialogHost {
             ("切换显示依赖关系", "Ctrl+D"),
             ("结束选中进程", "Del"),
             ("查看选中进程属性", "Alt+Enter"),
+            ("查看选中进程内存映射", "Ctrl+M"),
+            ("查看选中进程打开的文件", "Ctrl+O"),
+            ("设置选中进程亲和性", "Alt+S"),
+            ("强制停止选中进程", "Ctrl+K"),
             ("打开首选项", "Ctrl+,"),
             ("显示键盘快捷键", "Ctrl+?"),
             ("关闭当前弹窗或搜索栏", "Esc"),

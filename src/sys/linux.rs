@@ -12,8 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::model::{
-    FilesystemEntry, MemoryStats, OpenFileMatch, ProcessEntry, ProcessIdentity, ProcessSignal,
-    ProcessState, ResourcePoint, ResourceSnapshot,
+    CpuAffinity, FilesystemEntry, MemoryMapEntry, MemoryStats, OpenFileMatch, ProcessDetails,
+    ProcessEntry, ProcessIdentity, ProcessOpenFile, ProcessSignal, ProcessState, ResourcePoint,
+    ResourceSnapshot,
 };
 
 const MAX_HISTORY_CAPACITY: usize = 300;
@@ -335,6 +336,30 @@ pub struct ParsedProcStat {
 }
 
 impl ParsedProcStat {
+    /// 内核启动时刻（Unix 秒），来自 `/proc/stat` 的 `btime` 行，读取一次后缓存。
+    fn boot_time_unix() -> i64 {
+        static BTIME: OnceLock<i64> = OnceLock::new();
+
+        *BTIME.get_or_init(|| {
+            fs::read_to_string("/proc/stat")
+                .ok()
+                .and_then(|raw| {
+                    raw.lines().find_map(|line| {
+                        line.strip_prefix("btime ")
+                            .and_then(|v| v.trim().parse::<i64>().ok())
+                    })
+                })
+                .unwrap_or(0)
+        })
+    }
+
+    /// 由 `btime` 与本进程 `starttime` 推算进程启动的 Unix 秒。
+    fn started_at_unix(&self) -> i64 {
+        let tck = SystemClock::clk_tck().max(1) as i64;
+
+        Self::boot_time_unix() + (self.starttime_ticks as i64) / tck
+    }
+
     /// 从最后一个 `)` 之后切分 `/proc/<pid>/stat`，防止进程名含空格或括号导致字段错位。
     pub fn parse(raw: &str) -> Option<Self> {
         let open_paren = raw.find('(')?;
@@ -421,6 +446,64 @@ impl ParsedProcStat {
         }
 
         read_bytes.zip(write_bytes)
+    }
+
+    /// `/proc/<pid>/smaps_rollup` 的 `Private_Dirty`（GNOME 的「可写内存」口径）。
+    ///
+    /// 上游 `gnome-system-monitor` 的 `get_process_memory_writable()` 在 Linux 上累加的
+    /// 就是每个映射的 `private_dirty`（`74cabb1` 起的 `GLIBTOP_MAP_ENTRY_PRIVATE_DIRTY`），
+    /// 而不是「可写段的 RSS 汇总」。`smaps_rollup` 已把该值汇总成一行，
+    /// 比读整份 `smaps`（4000 VMA 约 6.4ms）便宜一个数量级。
+    fn parse_private_dirty(raw: &str) -> u64 {
+        raw.lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+
+                if name.trim() != "Private_Dirty" {
+                    return None;
+                }
+
+                value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .map(|kb| kb.saturating_mul(1024))
+            .unwrap_or(0)
+    }
+
+    /// `/proc/<pid>/cgroup` 的可读控制组描述：优先 v2 统一层级路径。
+    fn parse_cgroup(raw: &str) -> String {
+        let mut v2 = None;
+        let mut v1 = Vec::new();
+
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let mut cols = line.splitn(3, ':');
+
+            let Some(hierarchy_id) = cols.next() else {
+                continue;
+            };
+            let Some(controllers) = cols.next() else {
+                continue;
+            };
+            let Some(path) = cols.next() else {
+                continue;
+            };
+
+            if hierarchy_id.trim() == "0" && controllers.trim().is_empty() {
+                v2 = Some(path.trim().to_owned());
+            } else if !controllers.trim().is_empty() {
+                v1.push(controllers.trim().to_owned());
+            }
+        }
+
+        match v2 {
+            Some(path) => path,
+
+            None if !v1.is_empty() => v1.join(","),
+
+            None => String::new(),
+        }
     }
 
     fn parse_passwd(raw: &str) -> HashMap<u32, String> {
@@ -679,8 +762,8 @@ impl FilesystemEntry {
 }
 
 impl ProcessIdentity {
-    /// 校验目标 PID 的内核 `starttime` 后再发送信号，防止 PID 复用误杀。
-    pub fn send_signal(self, signal: ProcessSignal) -> Result<(), String> {
+    /// 校验目标 PID 仍为同一进程（`(pid, starttime)` 一致），防止 PID 复用误操作。
+    fn verify_alive(self) -> Result<(), String> {
         let stat_path = format!("/proc/{}/stat", self.pid);
 
         let raw = fs::read_to_string(&stat_path).map_err(|err| match err.kind() {
@@ -700,6 +783,13 @@ impl ProcessIdentity {
                 self.pid
             ));
         }
+
+        Ok(())
+    }
+
+    /// 校验目标 PID 的内核 `starttime` 后再发送信号，防止 PID 复用误杀。
+    pub fn send_signal(self, signal: ProcessSignal) -> Result<(), String> {
+        self.verify_alive()?;
 
         // SAFETY: 已完成 `(pid, starttime)` 一致性校验，传入合法 POSIX 信号编号。
         let rc = unsafe { libc::kill(self.pid, signal.to_libc()) };
@@ -721,6 +811,367 @@ impl ProcessIdentity {
 
             _ => Err(format!("向进程 {} 发送信号失败：{err}", self.pid)),
         }
+    }
+
+    /// 校验后把进程 nice 值调整为 `nice`（降优先级无需特权，提优先级需要 `CAP_SYS_NICE` 或 root）。
+    pub fn set_priority(self, nice: i64) -> Result<(), String> {
+        self.verify_alive()?;
+
+        let target = nice.clamp(-20, 19) as libc::c_int;
+
+        // SAFETY: `setpriority` 只接受整数参数，失败通过返回值与 `errno` 报告。
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, self.pid as libc::id_t, target) };
+
+        if rc == 0 {
+            return Ok(());
+        }
+
+        let err = Error::last_os_error();
+
+        match err.raw_os_error() {
+            Some(libc::EPERM) | Some(libc::EACCES) => Err(format!(
+                "权限不足：无法把进程 {} 的优先级调整为 {}（提高优先级需要更高权限）",
+                self.pid, target
+            )),
+
+            Some(libc::ESRCH) => Err(format!("进程 {} 已不存在", self.pid)),
+
+            _ => Err(format!("调整进程 {} 优先级失败：{err}", self.pid)),
+        }
+    }
+
+    /// 读取进程当前的 CPU 亲和性。
+    ///
+    /// 核心集合直接取自内核（`/sys/devices/system/cpu/possible`，回退到在线核心），
+    /// 不用 `resources.core_count`：那是 `/proc/stat` 的在线核心数，在核心 offline、
+    /// cgroup 受限或资源尚未采样时会比内核接受的位图更短，`sched_setaffinity` 会
+    /// 静默截断高位而不是报错，从而把进程绑到用户看不到的核心集合上。
+    ///
+    /// 读取失败（跨用户 `EPERM`、进程已退出、核心集合不可知）写进 `CpuAffinity::error`
+    /// 并把 `selected` 留空：失败绝不能被伪装成「全部核心已选」，否则用户点「应用」
+    /// 会把目标进程真实的核心绑定覆盖成臆造的集合。
+    pub fn cpu_affinity(self) -> CpuAffinity {
+        let available = CpuMask::possible_cores();
+
+        if available.is_empty() {
+            return CpuAffinity {
+                error: Some("无法确定系统的 CPU 核心集合".to_owned()),
+                ..CpuAffinity::default()
+            };
+        }
+
+        let bits = available.last().copied().unwrap_or(0) + 1;
+        let mut mask = CpuMask::zeroed(bits);
+
+        // SAFETY: 掩码按内核可能的最高核心号分配并零初始化，长度参数与之一致。
+        let rc = unsafe {
+            libc::sched_getaffinity(
+                self.pid as libc::pid_t,
+                mask.len(),
+                mask.as_mut_ptr() as *mut libc::cpu_set_t,
+            )
+        };
+
+        if rc != 0 {
+            let err = Error::last_os_error();
+
+            let message = match err.raw_os_error() {
+                Some(libc::EPERM) | Some(libc::EACCES) => format!(
+                    "权限不足：无法读取进程 {} 的 CPU 亲和性（其他用户的进程需要更高权限）",
+                    self.pid
+                ),
+
+                Some(libc::ESRCH) => format!("进程 {} 已不存在", self.pid),
+
+                _ => format!("读取进程 {} 的 CPU 亲和性失败：{err}", self.pid),
+            };
+
+            return CpuAffinity {
+                available,
+                selected: Vec::new(),
+                error: Some(message),
+            };
+        }
+
+        let selected = available
+            .iter()
+            .copied()
+            .filter(|&core| mask.is_set(core))
+            .collect::<Vec<_>>();
+
+        CpuAffinity {
+            selected: if selected.is_empty() {
+                available.clone()
+            } else {
+                selected
+            },
+            available,
+            error: None,
+        }
+    }
+
+    /// 校验后把进程 CPU 亲和性设置为 `cores`（空集合会被拒绝）。
+    pub fn set_cpu_affinity(self, cores: &[usize]) -> Result<(), String> {
+        if cores.is_empty() {
+            return Err("至少需要保留一个 CPU 核心".to_owned());
+        }
+
+        self.verify_alive()?;
+
+        let bits = cores.iter().copied().max().unwrap_or(0) + 1;
+        let mut mask = CpuMask::zeroed(bits);
+        for &core in cores {
+            mask.set(core);
+        }
+
+        // SAFETY: 掩码覆盖所选核心的最高位并完整初始化，长度参数与之一致。
+        let rc = unsafe {
+            libc::sched_setaffinity(
+                self.pid as libc::pid_t,
+                mask.len(),
+                mask.as_ptr() as *const libc::cpu_set_t,
+            )
+        };
+
+        if rc == 0 {
+            return Ok(());
+        }
+
+        let err = Error::last_os_error();
+
+        match err.raw_os_error() {
+            Some(libc::EPERM) | Some(libc::EACCES) => {
+                Err(format!("权限不足：无法设置进程 {} 的 CPU 亲和性", self.pid))
+            }
+
+            Some(libc::ESRCH) => Err(format!("进程 {} 已不存在", self.pid)),
+
+            Some(libc::EINVAL) => Err(format!("进程 {} 不接受所选的 CPU 核心集合", self.pid)),
+
+            _ => Err(format!("设置进程 {} CPU 亲和性失败：{err}", self.pid)),
+        }
+    }
+
+    /// 按需读取属性对话框需要的重字段（`smaps_rollup` / `attr/current` / `wchan` / `cgroup`）。
+    ///
+    /// 这些字段只在打开属性对话框时读一次，不进入周期采样路径；即便这样，
+    /// 可写内存也用 `smaps_rollup`（单行）而不是整份 `smaps`（4000 VMA 约 6.4ms）。
+    pub fn details(self) -> ProcessDetails {
+        let writable_bytes = fs::read_to_string(format!("/proc/{}/smaps_rollup", self.pid))
+            .map(|raw| ParsedProcStat::parse_private_dirty(&raw))
+            .unwrap_or(0);
+
+        let security_context = fs::read_to_string(format!("/proc/{}/attr/current", self.pid))
+            .map(|s| s.trim_end_matches(['\n', '\0']).to_owned())
+            .unwrap_or_default();
+
+        let wait_channel = fs::read_to_string(format!("/proc/{}/wchan", self.pid))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+
+        let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", self.pid))
+            .map(|s| ParsedProcStat::parse_cgroup(&s))
+            .unwrap_or_default();
+
+        ProcessDetails {
+            writable_bytes,
+            security_context,
+            wait_channel,
+            cgroup,
+        }
+    }
+
+    /// 读取 `/proc/<pid>/maps` 的内存映射段；权限不足或进程已退出时为空。
+    pub fn memory_maps(self) -> Vec<MemoryMapEntry> {
+        let Ok(raw) = fs::read_to_string(format!("/proc/{}/maps", self.pid)) else {
+            return Vec::new();
+        };
+
+        raw.lines().filter_map(MemoryMapEntry::parse).collect()
+    }
+
+    /// 读取 `/proc/<pid>/fd` 已打开的文件描述符目标（权限不足的条目跳过）。
+    pub fn open_files(self) -> Vec<ProcessOpenFile> {
+        let Ok(dir) = fs::read_dir(format!("/proc/{}/fd", self.pid)) else {
+            return Vec::new();
+        };
+
+        let mut files = dir
+            .flatten()
+            .filter_map(|entry| {
+                let fd = entry.file_name().to_string_lossy().into_owned();
+                let target = fs::read_link(entry.path()).ok()?;
+
+                Some(ProcessOpenFile {
+                    fd,
+                    target: target.to_string_lossy().into_owned(),
+                })
+            })
+            .collect::<Vec<_>>();
+
+        files.sort_by_key(|f| f.fd.parse::<i32>().unwrap_or(i32::MAX));
+
+        files
+    }
+}
+
+/// 动态长度 CPU 亲和性位图（`cpu_set_t` 在 glibc 中固定 1024 位，但核心数可在参数中裁剪）。
+struct CpuMask {
+    words: Vec<libc::c_ulong>,
+    bits: usize,
+}
+
+impl CpuMask {
+    /// 内核 CPU 编号的合理上限；`/proc/stat` 与 `/sys` 的解析共用这一约束，
+    /// 用于拒掉解析出的垃圾值（曾把 user jiffies 当成核心号，分配 5.41 MiB 位图）。
+    const MAX_CORES: usize = 8192;
+
+    fn zeroed(bits: usize) -> Self {
+        let words = bits.div_ceil(libc::c_ulong::BITS as usize).max(1);
+
+        Self {
+            words: vec![0; words],
+            bits,
+        }
+    }
+
+    /// 内核可能存在的 CPU 集合：优先读 `/sys/devices/system/cpu/possible`
+    /// （形如 `0-23`、`0-3,4-7`），不可读时回退到在线核心 `/sys/.../online`，
+    /// 再回退到 `/proc/stat` 的 `cpuN` 行。
+    fn possible_cores() -> Vec<usize> {
+        for path in [
+            "/sys/devices/system/cpu/possible",
+            "/sys/devices/system/cpu/online",
+        ] {
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Some(cores) = Self::parse_core_list(raw.trim())
+                && !cores.is_empty()
+            {
+                return cores;
+            }
+        }
+
+        fs::read_to_string("/proc/stat")
+            .map(|raw| Self::parse_proc_stat_cores(&raw))
+            .unwrap_or_default()
+    }
+
+    /// 从 `/proc/stat` 取 `cpuN` 行的核心号。
+    ///
+    /// 首行是聚合的 `cpu  <user> <nice> …`（`cpu` 后紧跟空白），其第一个字段是
+    /// user jiffies 而不是核心号；必须要求 `cpu` 之后紧跟数字，否则会把上千万的
+    /// 时间片当成核心号（进而分配数 MiB 的亲和性位图）。
+    fn parse_proc_stat_cores(raw: &str) -> Vec<usize> {
+        raw.lines()
+            .filter_map(|line| line.strip_prefix("cpu"))
+            .filter_map(|rest| {
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+
+                if digits == 0 {
+                    return None;
+                }
+
+                rest[..digits].parse::<usize>().ok()
+            })
+            .filter(|index| *index < Self::MAX_CORES)
+            .collect()
+    }
+
+    /// 解析内核的 CPU 列表语法（`0-23`、`0-3,8-11`）。
+    ///
+    /// 该文件是外部输入，可能被篡改或在虚拟化环境下写出超范围区间；
+    /// 任一编号达到 [`Self::MAX_CORES`] 即整体判为不可用（不截断成半份集合）。
+    fn parse_core_list(raw: &str) -> Option<Vec<usize>> {
+        let mut cores = Vec::new();
+
+        for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.split_once('-') {
+                Some((from, to)) => {
+                    let from = from.parse::<usize>().ok()?;
+                    let to = to.parse::<usize>().ok()?;
+
+                    if from > to || to >= Self::MAX_CORES {
+                        return None;
+                    }
+
+                    cores.extend(from..=to);
+
+                    continue;
+                }
+
+                None => {
+                    let core = part.parse::<usize>().ok()?;
+
+                    if core >= Self::MAX_CORES {
+                        return None;
+                    }
+
+                    cores.push(core);
+                }
+            }
+        }
+
+        Some(cores)
+    }
+
+    fn len(&self) -> usize {
+        self.words.len() * mem::size_of::<libc::c_ulong>()
+    }
+
+    fn is_set(&self, bit: usize) -> bool {
+        self.bit(bit)
+            .is_some_and(|(word, mask)| self.words[word] & mask != 0)
+    }
+
+    fn set(&mut self, bit: usize) {
+        if let Some((word, mask)) = self.bit(bit) {
+            self.words[word] |= mask;
+        }
+    }
+
+    fn bit(&self, bit: usize) -> Option<(usize, libc::c_ulong)> {
+        if bit >= self.bits {
+            return None;
+        }
+
+        let width = libc::c_ulong::BITS as usize;
+
+        Some((bit / width, 1 << (bit % width)))
+    }
+
+    fn as_ptr(&self) -> *const libc::c_ulong {
+        self.words.as_ptr()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut libc::c_ulong {
+        self.words.as_mut_ptr()
+    }
+}
+
+/// `/proc/<pid>/maps` 的一行，例如
+/// `7f8c1a000000-7f8c1a021000 r-xp 00000000 08:02 123456 /usr/lib/x86_64-linux-gnu/libc.so.6`。
+impl MemoryMapEntry {
+    /// 解析一行 `maps`；匿名映射没有文件名，`path` 为空。
+    fn parse(line: &str) -> Option<Self> {
+        let mut cols = line.split_whitespace();
+
+        let range = cols.next()?;
+        let (start, end) = range.split_once('-')?;
+        let perms = cols.next()?.to_owned();
+        let offset = u64::from_str_radix(cols.next()?, 16).ok()?;
+        let device = cols.next()?.to_owned();
+        let inode = cols.next()?.parse::<u64>().ok()?;
+        let path = cols.collect::<Vec<_>>().join(" ");
+
+        Some(Self {
+            start: u64::from_str_radix(start, 16).ok()?,
+            end: u64::from_str_radix(end, 16).ok()?,
+            perms,
+            offset,
+            device,
+            inode,
+            path,
+        })
     }
 }
 
@@ -1111,6 +1562,8 @@ impl ProcessSampler {
                     None => (None, None, None, None),
                 };
 
+            let started_at_unix = stat.started_at_unix();
+
             entries.push(ProcessEntry {
                 pid: stat.pid,
                 ppid: stat.ppid,
@@ -1131,6 +1584,8 @@ impl ProcessSampler {
                 disk_write_rate,
                 nice: stat.nice,
                 threads: stat.threads,
+                cpu_time_ticks: stat.cpu_ticks,
+                started_at_unix,
             });
         }
 
@@ -1257,5 +1712,50 @@ proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
             MemoryStats::parse_self_cgroup_v2_path("0::/user.slice/user-1000.slice\n").as_deref(),
             Some("user.slice/user-1000.slice")
         );
+    }
+
+    #[test]
+    fn private_dirty_is_read_from_smaps_rollup() {
+        // 与 GNOME 一致：可写内存取 `Private_Dirty` 汇总（kB），不是可写段 Rss 汇总。
+        let raw = concat!(
+            "55fe783c3000-55fe783c5000 r--p 00000000 00:25 15061906 /usr/bin/head\n",
+            "Size:                  8 kB\n",
+            "Rss:                   8 kB\n",
+            "Pss:                   4 kB\n",
+            "Private_Dirty:        96 kB\n",
+        );
+
+        assert_eq!(ParsedProcStat::parse_private_dirty(raw), 96 * 1024);
+
+        // 没有该行（老内核缺 smaps_rollup）时为 0，而不是 panic。
+        assert_eq!(ParsedProcStat::parse_private_dirty("Rss: 8 kB\n"), 0);
+    }
+
+    #[test]
+    fn proc_stat_cores_skip_the_aggregate_line() {
+        // 首行 `cpu  <jiffies>…` 的第一个字段是 user jiffies，不是核心号；
+        // 曾因此给 available 塞进 4500 万的假核心号并分配 5.41 MiB 位图。
+        let raw = concat!(
+            "cpu  45347134 20455 12345 67890 1234 0 567 0 0 0\n",
+            "cpu0 1893000 900 500 2800 40 0 20 0 0 0\n",
+            "cpu1 1880000 800 480 2790 39 0 19 0 0 0\n",
+        );
+
+        assert_eq!(CpuMask::parse_proc_stat_cores(raw), vec![0, 1]);
+    }
+
+    #[test]
+    fn possible_cores_rejects_absurd_indices() {
+        // `/sys/devices/system/cpu/possible` 的区间语法，以及超出内核上限的垃圾值。
+        assert_eq!(CpuMask::parse_core_list("0-3"), Some(vec![0, 1, 2, 3]));
+        assert_eq!(CpuMask::parse_core_list("0-1,8-9"), Some(vec![0, 1, 8, 9]));
+
+        let raw = concat!("cpu  45347134\n", "cpu0 1\n", "cpu99999 1\n");
+        assert_eq!(CpuMask::parse_proc_stat_cores(raw), vec![0]);
+
+        // `/sys` 与 `/proc/stat` 共用同一上限：超范围区间整体判为不可用，
+        // 不展开成百万元素的 Vec，也不截断成半份集合。
+        assert_eq!(CpuMask::parse_core_list("0-999999"), None);
+        assert_eq!(CpuMask::parse_core_list("0-1,99999-100000"), None);
     }
 }

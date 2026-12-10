@@ -83,6 +83,8 @@ fn seed_controller() -> AppController {
             disk_write_rate: Some(413_300.0),
             nice: 0,
             threads: 12,
+            cpu_time_ticks: 6800,
+            started_at_unix: 1_760_000_000,
         },
         ProcessEntry {
             pid: 162395,
@@ -104,6 +106,8 @@ fn seed_controller() -> AppController {
             disk_write_rate: None,
             nice: 0,
             threads: 8,
+            cpu_time_ticks: 1200,
+            started_at_unix: 1_760_000_500,
         },
     ]);
 
@@ -228,7 +232,7 @@ fn opens_shortcuts_about_and_search_open_files_dialogs_with_reduced_motion() {
     app.press("label:关闭对话框").expect("close about");
 
     app.press("label:主菜单").expect("open main menu");
-    app.press("搜索打开的文件(S)")
+    app.press("搜索打开的文件(O)")
         .expect("open search open files");
     app.wait_for("查找").expect("find button visible");
     app.press("label:关闭对话框")
@@ -1300,6 +1304,156 @@ fn telemetry_numbers_use_sans_font_with_tabular_nums() {
         .find(|(txt, _, _)| txt.as_str() == "Ctrl+R")
         .expect("shortcut text Ctrl+R captured");
     assert_eq!(key_family.as_deref(), Some(mono.as_str()));
+}
+
+#[test]
+fn process_context_menu_offers_gnome_actions_with_priority_submenu_and_properties_sections() {
+    let mut app = start_headless();
+
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("process row visible");
+
+    // 1) 右键进程行：`DataTable` 的右键回调定位锚点，弹出应用自绘的 `Menu`
+    //    （`DataTable` 自己监听右键，外层 `ContextMenu` 收不到事件）。
+    app.right_click("gnome-shell").expect("open process menu");
+
+    for item in [
+        "属性",
+        "内存映射",
+        "打开的文件",
+        "改变优先级",
+        "设置亲和性…",
+        "暂停",
+        "恢复",
+        "结束进程…",
+        "强制停止…",
+    ] {
+        app.wait_for(item)
+            .unwrap_or_else(|_| panic!("menu item {item:?} missing"));
+    }
+
+    // 2) 关闭菜单只回收「菜单目标态」：右键行仍保持选中，底部操作栏仍可用。
+    app.press_key("escape").expect("dismiss process menu");
+    app.wait_for_gone("内存映射", Duration::from_secs(2))
+        .expect("menu must close on Escape");
+    app.press("进程属性")
+        .expect("bottom bar stays enabled for the right-clicked row");
+    app.wait_for("进程信息")
+        .expect("properties must open after menu close");
+    app.press("text:关闭").expect("close properties dialog");
+
+    // 3) 再次右键，验证「改变优先级」是级联子菜单：悬停展开后出现五档预设 + 自定义…
+    //    （不就地展开）。
+    app.right_click("gnome-shell")
+        .expect("open process menu again");
+    app.hover("改变优先级")
+        .expect("hover priority submenu trigger");
+    for level in ["非常高", "高", "普通", "低", "非常低", "自定义…"] {
+        app.wait_for(level)
+            .unwrap_or_else(|_| panic!("priority level {level:?} missing"));
+    }
+
+    // 4) 直接选择「属性」（真实选择路径：菜单项触发动作并关闭菜单）。
+    //    测试不真正改写宿主机进程优先级，因此不做优先级点击。
+    app.press("属性").expect("choose properties from menu");
+
+    for section in ["详细信息", "状态", "使用情况", "进程信息"] {
+        app.wait_for(section)
+            .unwrap_or_else(|_| panic!("property section {section:?} missing"));
+    }
+
+    for row in [
+        "进程 ID",
+        "开始于",
+        "优先级",
+        "CPU 时间",
+        "可写内存",
+        "安全上下文",
+        "等候频道",
+        "控制组",
+    ] {
+        app.wait_for(row)
+            .unwrap_or_else(|_| panic!("property row {row:?} missing"));
+    }
+
+    app.wait_for("普通 (0)")
+        .expect("priority shown as label with nice value");
+
+    // 5) 属性对话框底部提供结束与强制停止入口（对齐 GNOME 的底部操作栏）。
+    app.wait_for("结束进程…")
+        .expect("terminate action in properties footer");
+    app.wait_for("强制停止…")
+        .expect("force stop action in properties footer");
+
+    app.press("text:关闭").expect("close properties dialog");
+}
+
+#[test]
+fn process_auxiliary_dialogs_show_maps_files_and_affinity_selection() {
+    let mut app = start_headless();
+
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("process row visible");
+    app.press("gnome-shell").expect("select process row");
+
+    // 内存映射：无权限/已退出的进程给出可读空状态，而不是空白弹窗。
+    app.right_click("gnome-shell").expect("open process menu");
+    app.press("内存映射").expect("choose memory maps");
+    app.wait_for("PID 1537 · 0 条映射")
+        .expect("maps dialog shows pid and count");
+    app.wait_for("没有可显示的内存映射（进程可能已退出或权限不足）")
+        .expect("maps empty state");
+    app.press("text:关闭").expect("close maps dialog");
+
+    // 打开的文件：显示计数说明与空状态。
+    app.right_click("gnome-shell").expect("open process menu");
+    app.press("打开的文件").expect("choose open files");
+    app.wait_for("PID 1537 · 0 个已打开的文件")
+        .expect("files dialog shows count");
+    app.press("text:关闭").expect("close files dialog");
+
+    // 设置亲和性：注入的 PID 在宿主机上不存在，读取失败必须显式报错，
+    // 并且「应用」置灰——失败态绝不能被当作「全部核心已选」写入内核。
+    app.right_click("gnome-shell").expect("open process menu");
+    app.press("设置亲和性…").expect("choose affinity");
+    app.wait_for("选择该进程允许运行的 CPU 核心（至少保留一个）。")
+        .expect("affinity hint visible");
+    app.wait_for("PID 1537 · 进程 1537 已不存在")
+        .expect("affinity read failure is reported, not faked as all cores");
+    app.wait_for("无法读取该进程的 CPU 亲和性（进程可能已退出或权限不足）")
+        .expect("affinity empty state");
+    assert!(
+        app.shows("CPU 0"),
+        "core list still renders from the kernel's CPU set"
+    );
+
+    // 「应用」必须置灰：否则用户一按就会用臆造的集合覆盖目标进程的绑定。
+    let apply_err = app
+        .press("应用")
+        .expect_err("apply must be disabled while the affinity is unknown");
+    assert!(
+        apply_err.contains("disabled"),
+        "apply should be disabled, got {apply_err:?}"
+    );
+
+    // 失败态下点任何一个核心都不能把「应用」解锁：复选框本身就该是禁用的。
+    let core_err = app
+        .press("CPU 3")
+        .expect_err("core rows must be disabled while the affinity is unknown");
+    assert!(
+        core_err.contains("disabled"),
+        "core rows should be disabled, got {core_err:?}"
+    );
+
+    let still_disabled = app
+        .press("应用")
+        .expect_err("apply must stay disabled after pressing a core");
+    assert!(
+        still_disabled.contains("disabled"),
+        "apply should stay disabled, got {still_disabled:?}"
+    );
+
+    app.press("取消").expect("cancel affinity dialog");
 }
 
 #[test]

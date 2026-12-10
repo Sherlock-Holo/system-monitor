@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nsh_core::geometry::{Point, Points};
 use nsh_core::platform::Appearance;
 use nsh_core::prelude::*;
 
 use crate::sys::{
-    FilesystemEntry, FsColumnsConfig, FsSortKey, OpenFileMatch, ProcessColumnsConfig, ProcessEntry,
-    ProcessFilter, ProcessIdentity, ProcessRowItem, ProcessSampler, ProcessSignal, ProcessSortKey,
-    ResourceSampler, ResourceSnapshot, SystemClock,
+    CpuAffinity, FilesystemEntry, FsColumnsConfig, FsSortKey, MemoryMapEntry, OpenFileMatch,
+    PriorityLevel, ProcessColumnsConfig, ProcessDetails, ProcessEntry, ProcessFilter,
+    ProcessIdentity, ProcessOpenFile, ProcessRowItem, ProcessSampler, ProcessSignal,
+    ProcessSortKey, ResourceSampler, ResourceSnapshot, SystemClock,
 };
 
 struct SamplingSchedule {
@@ -202,6 +204,10 @@ pub enum ActiveDialog {
         signal: ProcessSignal,
     },
     ProcessProperties(ProcessIdentity),
+    MemoryMaps(ProcessIdentity),
+    OpenFiles(ProcessIdentity),
+    SetAffinity(ProcessIdentity),
+    SetPriority(ProcessIdentity),
     SearchOpenFiles,
     Shortcuts,
     About,
@@ -309,6 +315,28 @@ pub struct AppController {
     pub open_files_query: Signal<String>,
     pub open_files_results: Signal<Vec<OpenFileMatch>>,
 
+    /// 当前「内存映射」弹窗展示的段表。
+    pub memory_maps: Signal<Vec<MemoryMapEntry>>,
+    /// 当前「打开的文件」弹窗展示的文件描述符。
+    pub process_open_files: Signal<Vec<ProcessOpenFile>>,
+    /// 当前「设置亲和性」弹窗的 CPU 集合。
+    pub cpu_affinity: Signal<CpuAffinity>,
+    /// 当前「自定义优先级」弹窗的 nice 值。
+    pub custom_nice: Signal<f64>,
+    /// 进程属性弹窗按需读取的重字段（`smaps_rollup` / `attr/current` / `wchan` / `cgroup`）。
+    pub process_details: Signal<ProcessDetails>,
+    /// 进程右键菜单锁定的目标（右键当下取定，防止刷新重排后误操作其他行）。
+    pub process_menu_target: Signal<Option<ProcessIdentity>>,
+    /// 进程右键菜单的打开位置（根视图坐标）。
+    pub process_menu_at: Signal<Point<Points>>,
+    /// 进程右键菜单是否打开。
+    pub process_menu_open: Signal<bool>,
+    /// 按进程打开的弹窗（内存映射 / 打开的文件 / 亲和性 / 属性）的代次，
+    /// 用于丢弃过期异步结果，避免旧进程数据写进新弹窗。
+    pub dialog_gen: Signal<u64>,
+    /// 当前按进程打开的弹窗是否仍在读取（用于展示加载态而不是空态）。
+    pub dialog_loading: Signal<bool>,
+
     resource_sampler: Arc<Mutex<ResourceSampler>>,
     process_sampler: Arc<Mutex<ProcessSampler>>,
     res_in_flight: Arc<AtomicBool>,
@@ -367,6 +395,19 @@ impl AppController {
             selected_fs_mount: signal(None),
             open_files_query: signal(String::new()),
             open_files_results: signal(Vec::new()),
+            memory_maps: signal(Vec::new()),
+            process_open_files: signal(Vec::new()),
+            cpu_affinity: signal(CpuAffinity::default()),
+            custom_nice: signal(0.0),
+            process_details: signal(ProcessDetails::default()),
+            process_menu_target: signal(None),
+            process_menu_at: signal(Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            }),
+            process_menu_open: signal(false),
+            dialog_gen: signal(0),
+            dialog_loading: signal(false),
             resource_sampler: Arc::new(Mutex::new(ResourceSampler::new(60))),
             process_sampler: Arc::new(Mutex::new(ProcessSampler::new())),
             res_in_flight: Arc::new(AtomicBool::new(false)),
@@ -601,6 +642,185 @@ impl AppController {
             Ok(()) => {
                 self.push_toast(
                     format!("已向进程 {} 发送{}信号", identity.pid, signal.label()),
+                    ToastTone::Info,
+                );
+                self.sample_processes_now();
+            }
+
+            Err(err) => self.push_toast(err, ToastTone::Error),
+        }
+    }
+
+    /// 应用「改变优先级」子菜单选择：写入 nice 值后刷新进程列表。
+    pub fn set_process_priority(&self, identity: ProcessIdentity, level: PriorityLevel) {
+        match identity.set_priority(level.nice()) {
+            Ok(()) => {
+                self.push_toast(
+                    format!("已把进程 {} 的优先级设为{}", identity.pid, level.label()),
+                    ToastTone::Info,
+                );
+                self.sample_processes_now();
+            }
+
+            Err(err) => self.push_toast(err, ToastTone::Error),
+        }
+    }
+
+    /// 打开「内存映射」并异步加载段表（读取 `/proc/<pid>/maps`）。
+    ///
+    /// 每次打开都推进 `dialog_gen`，读完只在代次未变时回写，避免旧进程的
+    /// 结果覆盖用户后来打开的另一个进程的弹窗。
+    pub fn open_memory_maps(&self, identity: ProcessIdentity) {
+        self.memory_maps.set(Vec::new());
+        self.active_dialog
+            .set(Some(ActiveDialog::MemoryMaps(identity)));
+
+        let maps = self.memory_maps;
+
+        self.load_async(move || identity.memory_maps(), move |list| maps.set(list));
+    }
+
+    /// 打开「打开的文件」并异步加载文件描述符列表。
+    pub fn open_process_files(&self, identity: ProcessIdentity) {
+        self.process_open_files.set(Vec::new());
+        self.active_dialog
+            .set(Some(ActiveDialog::OpenFiles(identity)));
+
+        let files = self.process_open_files;
+
+        self.load_async(move || identity.open_files(), move |list| files.set(list));
+    }
+
+    /// 打开「设置亲和性」并异步读取当前 CPU 亲和性（核心集合取自内核，不依赖采样结果）。
+    pub fn open_set_affinity(&self, identity: ProcessIdentity) {
+        self.cpu_affinity.set(CpuAffinity::default());
+        self.active_dialog
+            .set(Some(ActiveDialog::SetAffinity(identity)));
+
+        let affinity = self.cpu_affinity;
+
+        self.load_async(
+            move || identity.cpu_affinity(),
+            move |found| affinity.set(found),
+        );
+    }
+
+    /// 打开进程属性弹窗：设置弹窗并异步读取重字段（`smaps_rollup` / `attr/current` /
+    /// `wchan` / `cgroup`）。
+    ///
+    /// 读取由这个打开动作触发（不在视图构建期写信号），每次打开都重新读取，
+    /// 因此不存在「沿用上次 `wchan` / `cgroup`」的过期数据问题。
+    pub fn open_process_properties(&self, identity: ProcessIdentity) {
+        self.active_dialog
+            .set(Some(ActiveDialog::ProcessProperties(identity)));
+
+        self.process_details.set(ProcessDetails::default());
+
+        let details = self.process_details;
+
+        self.load_async(move || identity.details(), move |found| details.set(found));
+    }
+
+    /// 在后台读取弹窗数据并回写：推进代次、置加载态，读到后仅在代次未变时写信号。
+    ///
+    /// 代次校验让「A 打开 → 关闭 → B 打开」时 A 的慢结果不会覆盖 B 的数据。
+    fn load_async<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+        commit: impl FnOnce(T) + 'static,
+    ) {
+        let stamp = self.next_dialog_gen();
+        let loading = self.dialog_loading;
+
+        loading.set(true);
+
+        let gen_sig = self.dialog_gen;
+
+        spawn(async move {
+            let result = blocking(read).await;
+
+            if gen_sig.get_untracked() != stamp {
+                return;
+            }
+
+            loading.set(false);
+
+            if let Ok(value) = result {
+                commit(value);
+            }
+        });
+    }
+
+    fn next_dialog_gen(&self) -> u64 {
+        let next = self.dialog_gen.get_untracked().wrapping_add(1);
+
+        self.dialog_gen.set(next);
+
+        next
+    }
+
+    /// 在「设置亲和性」中切换某个核心（至少保留一个核心）。
+    pub fn toggle_affinity_core(&self, core: usize) {
+        self.cpu_affinity.update(|a| a.toggle(core));
+    }
+
+    /// 打开「自定义优先级」并带入当前 nice 值。
+    pub fn open_set_priority(&self, identity: ProcessIdentity) {
+        let current = self
+            .processes
+            .with_untracked(|list| {
+                list.iter()
+                    .find(|p| p.identity() == identity)
+                    .map(|p| p.nice as f64)
+            })
+            .unwrap_or(0.0);
+
+        self.custom_nice.set(current);
+        self.active_dialog
+            .set(Some(ActiveDialog::SetPriority(identity)));
+    }
+
+    /// 应用「自定义优先级」中的 nice 值并关闭弹窗。
+    pub fn apply_custom_priority(&self, identity: ProcessIdentity) {
+        let nice = self.custom_nice.get_untracked().round() as i64;
+
+        match identity.set_priority(nice) {
+            Ok(()) => {
+                self.active_dialog.set(None);
+                self.push_toast(
+                    format!("已把进程 {} 的 nice 值设为 {nice}", identity.pid),
+                    ToastTone::Info,
+                );
+                self.sample_processes_now();
+            }
+
+            Err(err) => self.push_toast(err, ToastTone::Error),
+        }
+    }
+
+    /// 应用「设置亲和性」的选择并关闭弹窗。
+    pub fn apply_cpu_affinity(&self, identity: ProcessIdentity) {
+        // 读取失败的未知态绝不能写入：那会把目标进程真实的绑定覆盖成臆造的集合。
+        if !self.cpu_affinity.with_untracked(CpuAffinity::is_known) {
+            self.push_toast(
+                "无法读取该进程的 CPU 亲和性，已取消本次设置".to_owned(),
+                ToastTone::Error,
+            );
+
+            return;
+        }
+
+        let cores = self.cpu_affinity.with_untracked(|a| a.selected.clone());
+
+        match identity.set_cpu_affinity(&cores) {
+            Ok(()) => {
+                self.active_dialog.set(None);
+                self.push_toast(
+                    format!(
+                        "已把进程 {} 绑定到 {} 个 CPU 核心",
+                        identity.pid,
+                        cores.len()
+                    ),
                     ToastTone::Info,
                 );
                 self.sample_processes_now();
@@ -905,6 +1125,8 @@ mod tests {
             disk_write_rate: None,
             nice: 0,
             threads: 1,
+            cpu_time_ticks: 0,
+            started_at_unix: 0,
         }
     }
 

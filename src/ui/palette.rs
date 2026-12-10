@@ -18,6 +18,11 @@ impl Palette {
         theme().radius
     }
 
+    /// 禁用态淡化强度；按钮、开关、输入框与复选行共用同一强度，避免各处各写一个魔法值。
+    pub fn disabled_opacity() -> f32 {
+        0.45
+    }
+
     pub fn canvas() -> AdaptiveColor {
         theme().background
     }

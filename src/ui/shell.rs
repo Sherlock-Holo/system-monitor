@@ -280,7 +280,7 @@ impl AppShell {
             .child(Controls::menu_separator())
             .child(Controls::menu_item(
                 Some(IconKind::FileSearch),
-                "搜索打开的文件(S)",
+                "搜索打开的文件(O)",
                 None,
                 false,
                 move || {
@@ -403,9 +403,47 @@ impl AppShell {
                 && c_prop.active_tab.get_untracked() == MainTab::Processes
                 && let Some(id) = c_prop.selected_process.get_untracked()
             {
-                c_prop
-                    .active_dialog
-                    .set(Some(ActiveDialog::ProcessProperties(id)));
+                c_prop.open_process_properties(id);
+            }
+        });
+
+        let c_maps = controller.clone();
+        on_key("mod+m", move |_| {
+            if c_maps.active_dialog.get_untracked().is_none()
+                && c_maps.active_tab.get_untracked() == MainTab::Processes
+                && let Some(id) = c_maps.selected_process.get_untracked()
+            {
+                c_maps.open_memory_maps(id);
+            }
+        });
+
+        let c_files = controller.clone();
+        on_key("mod+o", move |_| {
+            if c_files.active_dialog.get_untracked().is_none()
+                && c_files.active_tab.get_untracked() == MainTab::Processes
+                && let Some(id) = c_files.selected_process.get_untracked()
+            {
+                c_files.open_process_files(id);
+            }
+        });
+
+        let c_affinity = controller.clone();
+        on_key("alt+s", move |_| {
+            if c_affinity.active_dialog.get_untracked().is_none()
+                && c_affinity.active_tab.get_untracked() == MainTab::Processes
+                && let Some(id) = c_affinity.selected_process.get_untracked()
+            {
+                c_affinity.open_set_affinity(id);
+            }
+        });
+
+        let c_kill = controller.clone();
+        on_key("mod+k", move |_| {
+            if c_kill.active_dialog.get_untracked().is_none()
+                && c_kill.active_tab.get_untracked() == MainTab::Processes
+                && let Some(id) = c_kill.selected_process.get_untracked()
+            {
+                c_kill.request_process_signal(id, ProcessSignal::Kill);
             }
         });
 

@@ -1,6 +1,7 @@
 //! 系统资源快照与进程/文件系统领域模型定义。
 
 use std::collections::VecDeque;
+use std::mem;
 use std::path::PathBuf;
 
 /// 进程运行状态（映射自 `/proc/<pid>/stat` 状态字符）。
@@ -54,6 +55,71 @@ impl ProcessState {
 
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::DiskSleep)
+    }
+}
+
+/// 优先级档位（对齐 GNOME 系统监视器「改变优先级」的五个预设）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PriorityLevel {
+    VeryHigh,
+    High,
+    Normal,
+    Low,
+    VeryLow,
+}
+
+impl PriorityLevel {
+    /// 从高到低的全部预设，用于菜单渲染。
+    pub const ALL: [Self; 5] = [
+        Self::VeryHigh,
+        Self::High,
+        Self::Normal,
+        Self::Low,
+        Self::VeryLow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VeryHigh => "非常高",
+
+            Self::High => "高",
+
+            Self::Normal => "普通",
+
+            Self::Low => "低",
+
+            Self::VeryLow => "非常低",
+        }
+    }
+
+    /// 该档位写入内核的 nice 值。
+    pub fn nice(self) -> i64 {
+        match self {
+            Self::VeryHigh => -20,
+
+            Self::High => -10,
+
+            Self::Normal => 0,
+
+            Self::Low => 10,
+
+            Self::VeryLow => 19,
+        }
+    }
+
+    /// 由当前 nice 值归入最接近的档位（用于菜单选中态）。
+    pub fn from_nice(nice: i64) -> Self {
+        match nice {
+            ..=-16 => Self::VeryHigh,
+
+            -15..=-6 => Self::High,
+
+            -5..=5 => Self::Normal,
+
+            6..=14 => Self::Low,
+
+            _ => Self::VeryLow,
+        }
     }
 }
 
@@ -363,22 +429,22 @@ pub struct ProcessEntry {
 
     pub nice: i64,
     pub threads: u64,
+
+    /// 累计 CPU 时间（内核 jiffies，用户态 + 内核态）。
+    pub cpu_time_ticks: u64,
+    /// 进程启动时刻（Unix 秒；由内核 `btime` 与 `starttime` 推算）。
+    pub started_at_unix: i64,
 }
 
 impl ProcessEntry {
-    /// 优先级可读标签。
+    /// 优先级可读标签（不含菜单助记字母）。
     pub fn priority_label(&self) -> &'static str {
-        if self.nice < -7 {
-            "非常高"
-        } else if self.nice < 0 {
-            "高"
-        } else if self.nice == 0 {
-            "正常"
-        } else if self.nice <= 7 {
-            "低"
-        } else {
-            "非常低"
-        }
+        PriorityLevel::from_nice(self.nice).label()
+    }
+
+    /// 优先级完整描述（标签与原始 nice 值），对齐 GNOME 的「普通 (0)」。
+    pub fn priority_description(&self) -> String {
+        format!("{} ({})", self.priority_label(), self.nice)
     }
 
     pub fn identity(&self) -> ProcessIdentity {
@@ -387,6 +453,23 @@ impl ProcessEntry {
             starttime_ticks: self.starttime_ticks,
         }
     }
+}
+
+/// 进程属性弹窗按需读取的详细信息。
+///
+/// 与 [`ProcessEntry`] 分开是因为它们的读取成本远高于周期采样项：
+/// `/proc/<pid>/smaps` 的成本随 VMA 数量线性增长（4000 段约 6.4ms），
+/// 只应在用户打开属性对话框时读取一次，不能进每轮全量采样。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcessDetails {
+    /// 可写段的 RSS 汇总（`smaps` 中权限含 `w` 的段），对齐 GNOME 的「可写内存」。
+    pub writable_bytes: u64,
+    /// `/proc/<pid>/attr/current` 的安全上下文（SELinux / AppArmor，不可读时为空）。
+    pub security_context: String,
+    /// `/proc/<pid>/wchan` 的等候频道（权限不足时为空）。
+    pub wait_channel: String,
+    /// `/proc/<pid>/cgroup` 中 v2 控制组路径，或 v1 的控制器组合（不可读时为空）。
+    pub cgroup: String,
 }
 
 /// 树状展开后的展示行。
@@ -577,10 +660,136 @@ pub struct OpenFileMatch {
     pub target: String,
 }
 
+/// 单个进程持有的文件描述符（对应右键菜单「打开的文件」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessOpenFile {
+    pub fd: String,
+    pub target: String,
+}
+
+/// 单个进程的内存映射段（对应右键菜单「内存映射」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryMapEntry {
+    pub start: u64,
+    pub end: u64,
+    pub perms: String,
+    pub offset: u64,
+    pub device: String,
+    pub inode: u64,
+    pub path: String,
+}
+
+impl MemoryMapEntry {
+    /// 段起始虚拟地址，`0x` 前缀十六进制。
+    pub fn start_hex(&self) -> String {
+        format!("{:#x}", self.start)
+    }
+
+    /// 段结束虚拟地址（不含），`0x` 前缀十六进制。
+    pub fn end_hex(&self) -> String {
+        format!("{:#x}", self.end)
+    }
+
+    /// 段长度（字节）。
+    pub fn size_bytes(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// 进程 CPU 亲和性（可用核心数与已选核心位图）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CpuAffinity {
+    pub available: Vec<usize>,
+    pub selected: Vec<usize>,
+    /// 读取失败的原因（权限不足、进程已退出、核心集合不可知）。
+    ///
+    /// 失败必须是显式状态：绝不能用「全部核心已选」代替，否则弹窗会显示
+    /// 一个臆造的集合，用户点「应用」就会覆盖目标进程真实的绑定。
+    pub error: Option<String>,
+}
+
+impl CpuAffinity {
+    /// 是否成功读取到亲和性。
+    pub fn is_known(&self) -> bool {
+        self.error.is_none() && !self.available.is_empty()
+    }
+
+    /// 是否选中全部核心（读取失败时为 `false`）。
+    pub fn selects_all(&self) -> bool {
+        self.is_known() && self.selected == self.available
+    }
+
+    /// 在两者之间切换某个核心（不允许清空所有核心；未知态不响应）。
+    pub fn toggle(&mut self, core: usize) {
+        if !self.is_known() {
+            return;
+        }
+
+        if let Some(pos) = self.selected.iter().position(|&c| c == core) {
+            if self.selected.len() > 1 {
+                self.selected.remove(pos);
+            }
+        } else if self.available.contains(&core) {
+            self.selected.push(core);
+            self.selected.sort_unstable();
+        }
+    }
+}
+
 /// 系统遥测数值格式化器。
 pub struct TelemetryFormat;
 
 impl TelemetryFormat {
+    /// 把内核 jiffies 渲染成 GNOME 风格的 `分:秒.百分秒`（如 `21:27.61`）。
+    pub fn cpu_time(ticks: u64, clk_tck: u64) -> String {
+        let total_centis = ticks.saturating_mul(100).checked_div(clk_tck).unwrap_or(0);
+
+        let minutes = total_centis / 6000;
+        let seconds = (total_centis % 6000) / 100;
+        let centis = total_centis % 100;
+
+        format!("{minutes}:{seconds:02}.{centis:02}")
+    }
+
+    /// 把进程启动的 Unix 秒渲染成 `10:18 星期一`（本机时区）。
+    pub fn started_at(unix: i64) -> String {
+        if unix <= 0 {
+            return "—".to_owned();
+        }
+
+        // SAFETY: `localtime_r` 只写调用方提供的 `tm`，`unix` 为合法 `time_t`。
+        let mut tm = unsafe { mem::zeroed::<libc::tm>() };
+        let ok = unsafe { !libc::localtime_r(&(unix as libc::time_t), &mut tm).is_null() };
+        if !ok {
+            return "—".to_owned();
+        }
+
+        format!(
+            "{:02}:{:02} {}",
+            tm.tm_hour,
+            tm.tm_min,
+            Self::weekday_label(tm.tm_wday)
+        )
+    }
+
+    fn weekday_label(wday: libc::c_int) -> &'static str {
+        match wday {
+            0 => "星期日",
+
+            1 => "星期一",
+
+            2 => "星期二",
+
+            3 => "星期三",
+
+            4 => "星期四",
+
+            5 => "星期五",
+
+            _ => "星期六",
+        }
+    }
+
     /// 格式化字节容量（支持 IEC 1024 与 SI 1000 两种标准）。
     pub fn bytes(bytes: u64, iec: bool) -> String {
         let base = if iec { 1024.0 } else { 1000.0 };
@@ -652,6 +861,77 @@ impl TelemetryFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_levels_map_to_nice_values_and_back() {
+        // 预设档位与内核 nice 值的双向映射（菜单选中态依赖 from_nice）。
+        for level in PriorityLevel::ALL {
+            assert_eq!(PriorityLevel::from_nice(level.nice()), level);
+        }
+
+        assert_eq!(PriorityLevel::from_nice(-20), PriorityLevel::VeryHigh);
+        assert_eq!(PriorityLevel::from_nice(0), PriorityLevel::Normal);
+        assert_eq!(PriorityLevel::from_nice(19), PriorityLevel::VeryLow);
+        assert_eq!(PriorityLevel::Normal.label(), "普通");
+    }
+
+    #[test]
+    fn cpu_time_and_start_time_format_like_gnome_system_monitor() {
+        // 100Hz 下 128_761 jiffies = 1287.61 秒 = 21:27.61，与 GNOME 一致。
+        assert_eq!(TelemetryFormat::cpu_time(128_761, 100), "21:27.61");
+        assert_eq!(TelemetryFormat::cpu_time(0, 100), "0:00.00");
+        // 无效时间戳回退为占位符，避免 1970 年假数据。
+        assert_eq!(TelemetryFormat::started_at(0), "—");
+        assert_eq!(TelemetryFormat::started_at(-1), "—");
+    }
+
+    #[test]
+    fn affinity_toggle_never_empties_the_selection() {
+        let mut affinity = CpuAffinity {
+            available: vec![0, 1, 2],
+            selected: vec![0],
+            error: None,
+        };
+
+        affinity.toggle(1);
+        assert_eq!(affinity.selected, vec![0, 1]);
+
+        affinity.toggle(0);
+        assert_eq!(affinity.selected, vec![1]);
+
+        // 最后一个核心不能被取消，避免写入空掩码。
+        affinity.toggle(1);
+        assert_eq!(affinity.selected, vec![1]);
+        assert!(!affinity.selects_all());
+
+        affinity.toggle(0);
+        affinity.toggle(2);
+        assert!(affinity.selects_all());
+
+        affinity.toggle(1);
+        assert!(!affinity.selects_all());
+        assert_eq!(affinity.selected, vec![0, 2]);
+    }
+
+    #[test]
+    fn failed_affinity_read_is_never_reported_as_all_cores() {
+        // 读取失败必须是显式的未知态：「全部核心已选」会让弹窗的「应用」
+        // 把目标进程真实的绑定覆盖成臆造的集合。
+        let mut failed = CpuAffinity {
+            available: vec![0, 1, 2],
+            selected: Vec::new(),
+            error: Some("权限不足".to_owned()),
+        };
+
+        assert!(!failed.is_known());
+        assert!(!failed.selects_all());
+
+        // 未知态下勾选核心也不生效：否则「未知」会被用户的点击变成「已选」，
+        // 连带解锁本应禁用的提交按钮。
+        failed.toggle(1);
+        assert!(failed.selected.is_empty());
+        assert!(!failed.is_known());
+    }
 
     #[test]
     fn rate_formatting_matches_iec_and_si_bases_for_bytes_and_bits() {

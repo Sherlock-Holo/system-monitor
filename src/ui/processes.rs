@@ -4,8 +4,8 @@
 //! - 底部「结束进程」与「属性」操作栏
 
 use nsh_base::{
-    ContextMenuEvents, DataTableAlign, DataTableCell, DataTableColumn, DataTableContextMenu,
-    DataTableRows, DataTableSelection, DataTableTarget,
+    DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableColumn, DataTableContextMenu,
+    DataTableRows, DataTableSelection, DataTableTarget, MenuElement,
 };
 use nsh_core::prelude::*;
 
@@ -13,9 +13,9 @@ use super::controls::{BadgeTone, ButtonSize, ButtonVariant, Controls};
 use super::icons::IconKind;
 use super::motion::MotionTokens;
 use super::palette::Palette;
-use crate::state::{ActiveDialog, AppController};
+use crate::state::AppController;
 use crate::sys::{
-    ProcessColumnsConfig, ProcessIdentity, ProcessRowItem, ProcessSignal, ProcessSortKey,
+    PriorityLevel, ProcessColumnsConfig, ProcessRowItem, ProcessSignal, ProcessSortKey,
     ProcessState, TelemetryFormat,
 };
 
@@ -30,8 +30,6 @@ impl ProcessesView {
             move || controller.visible_process_rows()
         });
 
-        let context_target = signal(None::<ProcessIdentity>);
-
         view()
             .flex_1()
             .min_h(px(0.0))
@@ -40,11 +38,7 @@ impl ProcessesView {
             .p_3()
             .gap_2p5()
             .child(Self::search_strip(controller.clone()))
-            .child(Self::process_table(
-                controller.clone(),
-                rows_data,
-                context_target,
-            ))
+            .child(Self::process_table(controller.clone(), rows_data))
             .child(Self::bottom_bar(controller, rows_data))
     }
 
@@ -109,7 +103,6 @@ impl ProcessesView {
     fn process_table(
         controller: AppController,
         rows_data: Memo<Vec<ProcessRowItem>>,
-        context_target: Signal<Option<ProcessIdentity>>,
     ) -> impl IntoElement {
         let ctrl_cols = controller.clone();
         let ctrl_table = controller.clone();
@@ -118,7 +111,12 @@ impl ProcessesView {
         let ctrl_double = controller.clone();
         let ctrl_render = controller.clone();
         let ctrl_menu = controller.clone();
-        let ctrl_sel_prop = controller;
+        let ctrl_sel_prop = controller.clone();
+        let ctrl_anchor = controller.clone();
+        let ctrl_wrap = controller;
+
+        // 右键菜单的锚点容器：`DataTable` 占满它；零尺寸锚点放在指针换算出的局部位置。
+        let container_ref = element_ref();
 
         let columns = computed(move || {
             ctrl_cols
@@ -239,8 +237,6 @@ impl ProcessesView {
                 }
             })
             .on_selection_change(move |sel: &Option<DataTableSelection>| {
-                context_target.set(None);
-
                 let picked = sel
                     .and_then(|s| s.row)
                     .and_then(|idx| {
@@ -258,62 +254,220 @@ impl ProcessesView {
                     let id = item.entry.identity();
 
                     ctrl_double.selected_process.set(Some(id));
-                    ctrl_double
-                        .active_dialog
-                        .set(Some(ActiveDialog::ProcessProperties(id)));
+                    ctrl_double.open_process_properties(id);
                 }
             })
             .on_context_menu(move |ev: &DataTableContextMenu| {
-                if let Some(row) = ev.row
-                    && let Some(item) =
-                        rows_data.with_untracked(|list| list.get(row as usize).cloned())
-                {
-                    // 右键当下立即锁定不可变 ProcessIdentity，防止刷新重排后误杀其他行进程。
-                    let id = item.entry.identity();
+                let Some(row) = ev.row else {
+                    return;
+                };
+                let Some(item) = rows_data.with_untracked(|list| list.get(row as usize).cloned())
+                else {
+                    return;
+                };
 
-                    context_target.set(Some(id));
-                    ctrl_menu.selected_process.set(Some(id));
-                } else {
-                    context_target.set(None);
-                }
+                // 右键当下立即锁定不可变 ProcessIdentity，防止刷新重排后误杀其他行进程。
+                let id = item.entry.identity();
+
+                ctrl_menu.selected_process.set(Some(id));
+                ctrl_menu.process_menu_target.set(Some(id));
+
+                // `DataTable` 自己监听右键（`nsh-core` 规定 context menu 只有一个监听者），
+                // 外层 `ContextMenu` 收不到事件；因此把指针位置换成本容器的局部坐标，
+                // 由容器内的零尺寸锚点定位，菜单仍是应用自绘的 `Controls::point_menu`。
+                let container = container_ref;
+                let at = ctrl_menu.process_menu_at;
+                let open = ctrl_menu.process_menu_open;
+                let (x, y) = (ev.x, ev.y);
+
+                spawn(async move {
+                    let Some(measured) = container.measure().await else {
+                        return;
+                    };
+
+                    at.set(Point {
+                        x: x - measured.page.x,
+                        y: y - measured.page.y,
+                    });
+                    open.set(true);
+                });
             });
 
-        let target_identity = move || {
-            context_target
-                .get()
-                .or_else(|| ctrl_menu.selected_process.get())
-        };
+        // 右键菜单的锚点：零尺寸绝对定位视图，位置由 `onContextMenu` 换算出的局部坐标决定。
+        let anchor = view()
+            .absolute()
+            .left(move || px(ctrl_anchor.process_menu_at.get().x.0))
+            .top(move || px(ctrl_anchor.process_menu_at.get().y.0))
+            .size_0();
 
-        let c_stop = ctrl_menu.clone();
-        let c_cont = ctrl_menu.clone();
-        let c_term = ctrl_menu.clone();
-        let c_kill = ctrl_menu.clone();
-        let c_prop = ctrl_menu;
+        let table_handle = component_ref::<DataTable>();
 
-        Controls::context_menu(table)
-            .on_open_change(move |ev: &ContextMenuEvents| {
-                if let ContextMenuEvents::OpenChange(false, _) = ev {
-                    context_target.set(None);
+        view()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .element_ref(&container_ref)
+            .child(table.component_ref(&table_handle))
+            .child(Self::process_menu(ctrl_wrap, anchor, table_handle))
+    }
+
+    /// 进程行的右键菜单（应用自绘 `Menu`，与工具栏菜单同一套 token 与动效）。
+    ///
+    /// `DataTable` 自己监听右键（`nsh-core` 规定 context menu 只有一个监听者），
+    /// 外层 `ContextMenu` 收不到事件；菜单内容在打开时才生成，目标取自右键当下
+    /// 锁定的 `process_menu_target`。
+    fn process_menu(
+        controller: AppController,
+        anchor: impl IntoElement,
+        table: ComponentRef<DataTable>,
+    ) -> MenuElement {
+        let c_prop = controller.clone();
+        let c_maps = controller.clone();
+        let c_files = controller.clone();
+        let c_priority = controller.clone();
+        let c_affinity = controller.clone();
+        let c_stop = controller.clone();
+        let c_cont = controller.clone();
+        let c_term = controller.clone();
+        let c_kill = controller.clone();
+        let c_close = controller.clone();
+        let c_target = controller.clone();
+
+        let mut menu = Controls::point_menu(
+            anchor,
+            {
+                let c = controller.clone();
+                move || c.process_menu_open.get()
+            },
+            move |open| {
+                c_close.process_menu_open.set(open);
+
+                if !open {
+                    // 只回收「菜单目标态」：右键行的高亮与被操作对象。
+                    // `selected_process` 是选择态，属于用户的操作对象，不能因浮层关闭而抹掉。
+                    c_close.process_menu_target.set(None);
+
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        api.clear_menu_target();
+                    }
                 }
-            })
+            },
+        )
+        .child(Controls::menu_item(
+            Some(IconKind::Info),
+            "属性",
+            Some("Alt+Enter"),
+            false,
+            move || {
+                if let Some(id) = c_target.process_menu_target.get_untracked() {
+                    c_prop.open_process_properties(id);
+                }
+            },
+        ))
+        .child(Controls::menu_separator())
+        .child(Controls::menu_item(
+            Some(IconKind::MemoryStick),
+            "内存映射",
+            Some("Ctrl+M"),
+            false,
+            move || {
+                if let Some(id) = c_target.process_menu_target.get_untracked() {
+                    c_maps.open_memory_maps(id);
+                }
+            },
+        ))
+        .child(Controls::menu_item(
+            Some(IconKind::FileSearch),
+            "打开的文件",
+            Some("Ctrl+O"),
+            false,
+            move || {
+                if let Some(id) = c_target.process_menu_target.get_untracked() {
+                    c_files.open_process_files(id);
+                }
+            },
+        ))
+        .child(Controls::menu_separator());
+
+        let mut priority = Controls::submenu_item(IconKind::ArrowUp, "改变优先级");
+
+        for level in PriorityLevel::ALL {
+            let c_pick = c_priority.clone();
+
+            priority = priority.child(Controls::menu_radio_item(
+                level.label(),
+                {
+                    let c = c_priority.clone();
+
+                    move || {
+                        c.process_menu_target.get().is_some_and(|id| {
+                            c.processes
+                                .with(|list| {
+                                    list.iter()
+                                        .find(|p| p.identity() == id)
+                                        .map(|p| PriorityLevel::from_nice(p.nice) == level)
+                                })
+                                .unwrap_or(false)
+                        })
+                    }
+                },
+                move || {
+                    if let Some(id) = c_pick.process_menu_target.get_untracked() {
+                        c_pick.set_process_priority(id, level);
+                    }
+                },
+            ));
+        }
+
+        let c_custom = c_priority;
+
+        priority = priority
+            .child(Controls::menu_separator())
             .child(Controls::menu_item(
-                Some(IconKind::Pause),
-                "停止进程",
+                None,
+                "自定义…",
                 None,
                 false,
                 move || {
-                    if let Some(id) = target_identity() {
+                    if let Some(id) = c_custom.process_menu_target.get_untracked() {
+                        c_custom.open_set_priority(id);
+                    }
+                },
+            ));
+
+        menu = menu
+            .child(priority)
+            .child(Controls::menu_item(
+                Some(IconKind::SlidersHorizontal),
+                "设置亲和性…",
+                None,
+                false,
+                move || {
+                    if let Some(id) = c_affinity.process_menu_target.get_untracked() {
+                        c_affinity.open_set_affinity(id);
+                    }
+                },
+            ))
+            .child(Controls::menu_separator())
+            .child(Controls::menu_item(
+                Some(IconKind::Pause),
+                "暂停",
+                None,
+                false,
+                move || {
+                    if let Some(id) = c_stop.process_menu_target.get_untracked() {
                         c_stop.request_process_signal(id, ProcessSignal::Stop);
                     }
                 },
             ))
             .child(Controls::menu_item(
                 Some(IconKind::Play),
-                "继续进程",
+                "恢复",
                 None,
                 false,
                 move || {
-                    if let Some(id) = target_identity() {
+                    if let Some(id) = c_cont.process_menu_target.get_untracked() {
                         c_cont.request_process_signal(id, ProcessSignal::Cont);
                     }
                 },
@@ -321,40 +475,28 @@ impl ProcessesView {
             .child(Controls::menu_separator())
             .child(Controls::menu_item(
                 Some(IconKind::OctagonX),
-                "结束进程",
+                "结束进程…",
                 Some("Del"),
                 true,
                 move || {
-                    if let Some(id) = target_identity() {
+                    if let Some(id) = c_term.process_menu_target.get_untracked() {
                         c_term.request_process_signal(id, ProcessSignal::Term);
                     }
                 },
             ))
             .child(Controls::menu_item(
                 Some(IconKind::AlertCircle),
-                "强制杀死",
-                None,
+                "强制停止…",
+                Some("Ctrl+K"),
                 true,
                 move || {
-                    if let Some(id) = target_identity() {
+                    if let Some(id) = c_kill.process_menu_target.get_untracked() {
                         c_kill.request_process_signal(id, ProcessSignal::Kill);
                     }
                 },
-            ))
-            .child(Controls::menu_separator())
-            .child(Controls::menu_item(
-                Some(IconKind::Info),
-                "属性",
-                Some("Alt+Enter"),
-                false,
-                move || {
-                    if let Some(id) = target_identity() {
-                        c_prop
-                            .active_dialog
-                            .set(Some(ActiveDialog::ProcessProperties(id)));
-                    }
-                },
-            ))
+            ));
+
+        menu
     }
 
     fn bottom_bar(
@@ -409,9 +551,7 @@ impl ProcessesView {
                     ButtonVariant::Secondary,
                     move || {
                         if let Some(id) = c_prop.selected_process.get_untracked() {
-                            c_prop
-                                .active_dialog
-                                .set(Some(ActiveDialog::ProcessProperties(id)));
+                            c_prop.open_process_properties(id);
                         }
                     },
                 )

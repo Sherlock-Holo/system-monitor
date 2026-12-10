@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    self, ButtonElement, ContextMenuElement, DataTableAlign, DataTableColumn, DataTableColumnPress,
-    DataTableElement, DataTableHeaderCell, DataTableSort, DataTableSortDirection, DataTableStyles,
-    MenuElement, MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement,
+    self, ButtonElement, DataTableAlign, DataTableColumn, DataTableColumnPress, DataTableElement,
+    DataTableHeaderCell, DataTableSort, DataTableSortDirection, DataTableStyles, MenuElement,
+    MenuEvent, MenuItemElement, MenuSeparatorElement, NumberInputElement, SliderElement,
     SliderValue, SubmenuElement, SwitchElement, TabElement, TabsElement, text_view::PartStyle,
 };
 use nsh_core::ModalAnimation;
@@ -160,7 +160,7 @@ impl Controls {
             .gap_1p5()
             .rounded(Palette::radius)
             .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
-            .disabled_style(|s| s.opacity(0.45));
+            .disabled_style(|s| s.opacity(Palette::disabled_opacity()));
 
         let sized = match size {
             ButtonSize::Xs => base.px_2().py_0p5(),
@@ -204,7 +204,7 @@ impl Controls {
             .justify_center()
             .rounded(Palette::radius)
             .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
-            .disabled_style(|s| s.opacity(0.45))
+            .disabled_style(|s| s.opacity(Palette::disabled_opacity()))
             .on_press(on_press);
 
         let styled = variant.apply(base);
@@ -259,7 +259,7 @@ impl Controls {
                 })
                 .hover(|s| s.bg(Palette::active_item))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
-                .disabled_style(|s| s.opacity(0.45)),
+                .disabled_style(|s| s.opacity(Palette::disabled_opacity())),
             MotionTokens::ICON_PRESS_SCALE,
         )
         .child(kind.render(px(15.0), move || {
@@ -288,7 +288,7 @@ impl Controls {
                 .rounded(Palette::radius)
                 .hover(|s| s.bg(Palette::active_item))
                 .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
-                .disabled_style(|s| s.opacity(0.45)),
+                .disabled_style(|s| s.opacity(Palette::disabled_opacity())),
             MotionTokens::ICON_PRESS_SCALE,
         )
         .child(kind.render(px(15.5), Palette::ink_muted))
@@ -384,7 +384,7 @@ impl Controls {
             .items_center()
             .hover(|s| s.opacity(0.92))
             .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
-            .disabled_style(|s| s.opacity(0.45))
+            .disabled_style(|s| s.opacity(Palette::disabled_opacity()))
             .track_style(|s| {
                 s.w(px(38.0))
                     .h(px(22.0))
@@ -1130,13 +1130,56 @@ impl Controls {
             .popup_ending_style(Self::popup_ending_style)
     }
 
-    /// 表格/列表右键上下文菜单。
-    pub fn context_menu(trigger: impl IntoElement) -> ContextMenuElement {
-        nsh_base::context_menu()
+    /// 受控菜单（应用自绘，与工具栏菜单同一套 token 与动效）。
+    ///
+    /// `trigger` 是锚点元素：把它放在要弹出的位置（通常是一个零尺寸的绝对定位视图），
+    /// 菜单就会从该点向下展开；`open` 由调用方控制，关闭时通过 `on_open_change` 回报。
+    pub fn point_menu(
+        trigger: impl IntoElement,
+        open: impl Fn() -> bool + 'static,
+        on_open_change: impl Fn(bool) + 'static,
+    ) -> MenuElement {
+        nsh_base::menu()
             .trigger(trigger)
+            .open(move || Some(open()))
+            .on_open_change(move |ev: &MenuEvent| {
+                if let MenuEvent::OpenChange(next, _) = ev {
+                    on_open_change(*next);
+                }
+            })
+            .placement(Placement::Bottom)
+            .align(Align::Start)
+            .offset(px(0.0))
+            .margin(px(8.0))
             .popup_style(Self::popup_surface)
             .popup_starting_style(Self::popup_starting_style)
             .popup_ending_style(Self::popup_ending_style)
+    }
+
+    /// 级联子菜单（尾随 ChevronRight 表示可展开）。
+    pub fn submenu_item(icon: IconKind, label: impl IntoReactive<SharedString>) -> SubmenuElement {
+        let row = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(icon.render(px(14.0), Palette::ink_muted))
+            .child(
+                text(label)
+                    .whitespace_nowrap()
+                    .text_size(px(13.0))
+                    .text_color(Palette::ink),
+            );
+
+        let trigger = MotionTokens::row_transition(row)
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .hover(|s| s.bg(Palette::active_item))
+            .active(|s| s.bg(Palette::border))
+            .focus_visible(|s| s.bg(Palette::active_item))
+            .child(IconKind::ChevronRight.render(px(12.5), Palette::ink_subtle));
+
+        nsh_base::submenu().offset(px(2.0)).trigger(trigger)
     }
 
     /// 菜单普通动作项（支持可选快捷键提示与危险语义）。
@@ -1169,7 +1212,7 @@ impl Controls {
             .hover(|s| s.bg(Palette::active_item))
             .active(|s| s.bg(Palette::border))
             .focus_visible(|s| s.bg(Palette::active_item))
-            .disabled_style(|s| s.opacity(0.45))
+            .disabled_style(|s| s.opacity(Palette::disabled_opacity()))
             .on_select(on_select);
 
         let mut left = view().flex_row().items_center().gap_2();
@@ -1287,37 +1330,6 @@ impl Controls {
         item
     }
 
-    /// 级联子菜单。
-    pub fn submenu_item(icon: IconKind, label: impl IntoReactive<SharedString>) -> SubmenuElement {
-        let trigger = MotionTokens::row_transition(view())
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .hover(|s| s.bg(Palette::active_item))
-            .active(|s| s.bg(Palette::border))
-            .focus_visible(|s| s.bg(Palette::active_item))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(icon.render(px(14.0), Palette::ink_muted))
-                    .child(
-                        text(label)
-                            .whitespace_nowrap()
-                            .text_size(px(13.0))
-                            .text_color(Palette::ink),
-                    ),
-            )
-            .child(IconKind::ChevronRight.render(px(12.5), Palette::ink_subtle));
-
-        nsh_base::submenu().offset(px(4.0)).trigger(trigger)
-    }
-
     /// 菜单分割线。
     pub fn menu_separator() -> MenuSeparatorElement {
         nsh_base::menu_separator()
@@ -1374,6 +1386,127 @@ impl Controls {
                     .text_color(Palette::ink_muted),
             )
             .child(val.flex_1().min_w(px(0.0)).text_right().truncate())
+    }
+
+    /// 上下堆叠的键值行（标签在上、值在下，对齐 GNOME 属性页的长文本字段）。
+    pub fn kv_block(
+        label: impl IntoReactive<SharedString>,
+        value: impl Fn() -> String + 'static,
+        value_style: KvValueStyle,
+    ) -> View {
+        let val = match value_style {
+            KvValueStyle::Plain => text(value).text_size(px(13.0)).text_color(Palette::ink),
+
+            KvValueStyle::Tabular => Self::numeric_text(value, px(13.0)),
+
+            KvValueStyle::Mono => Self::mono_text(value, px(12.0)).text_color(Palette::ink_muted),
+        };
+
+        view()
+            .w_full()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .text_color(Palette::ink_subtle),
+            )
+            .child(val.w_full().min_w(px(0.0)))
+    }
+
+    /// 属性弹窗中的分组标题卡片：标题 + 白卡内以发丝线分隔的多行。
+    pub fn property_section(title: &'static str, rows: Vec<AnyElement>) -> View {
+        let mut card = Self::card_surface().w_full().flex_col().overflow_hidden();
+        let count = rows.len();
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            card = card.child(view().w_full().px_3p5().py_2().child(row));
+            if idx + 1 < count {
+                card = card.child(view().w_full().h(px(1.0)).bg(Palette::border));
+            }
+        }
+
+        view()
+            .w_full()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                text(title)
+                    .role(AccessibilityRole::Header)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Palette::ink)
+                    .px_1(),
+            )
+            .child(card)
+    }
+
+    /// 弹窗底部操作栏（左侧状态或说明，右侧操作按钮组）。
+    pub fn dialog_footer(
+        leading: Option<AnyElement>,
+        actions: Vec<AnyElement>,
+    ) -> impl IntoElement {
+        let mut bar = view().w_full().flex_row().items_center().gap_2p5();
+
+        if let Some(leading) = leading {
+            bar = bar.child(view().flex_1().min_w(px(0.0)).child(leading));
+        } else {
+            bar = bar.child(view().flex_1());
+        }
+
+        for action in actions {
+            bar = bar.child(action);
+        }
+
+        view()
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .bg(Palette::surface)
+            .border_t_1()
+            .border_color(Palette::border)
+            .child(bar)
+    }
+
+    /// 复选行（封装 `nsh_base::checkbox`，左侧标签、右侧方框，用于亲和性核心选择）。
+    ///
+    /// `enabled` 为假时整行不可勾选、不可按压：读取失败的未知态不能留可编辑入口，
+    /// 否则用户点一下就会把「未知」变成「已选」，连带解锁本应禁用的提交按钮。
+    pub fn checkbox_row(
+        label: impl IntoReactive<SharedString>,
+        checked: impl Fn() -> bool + Copy + 'static,
+        enabled: impl Fn() -> bool + Copy + 'static,
+        on_change: impl Fn(bool) + 'static,
+    ) -> impl IntoElement {
+        nsh_base::checkbox()
+            .checked(checked)
+            .disabled(move || !enabled())
+            .role(Some(AccessibilityRole::Checkbox))
+            .on_change(move |next: &bool| on_change(*next))
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3p5()
+            .py_2()
+            .rounded_md()
+            .hover(|s| s.bg(Palette::active_item))
+            .active(|s| s.bg(Palette::border))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(Palette::ring))
+            .disabled_style(|s| s.opacity(Palette::disabled_opacity()))
+            .child(text(label).text_size(px(13.0)).text_color(Palette::ink))
+            .indicator_style(|s| {
+                s.size(px(16.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded_xs()
+                    .border_1()
+                    .border_color(Palette::border_strong)
+                    .bg(Palette::card)
+                    .checked(|c| c.bg(Palette::primary).border_color(Palette::primary))
+            })
+            .indicator(IconKind::Check.render(px(12.0), Palette::primary_fg))
     }
 
     /// 语义徽标。
