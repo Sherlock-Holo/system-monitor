@@ -5,6 +5,7 @@ pub mod dialogs;
 pub mod filesystems;
 pub mod fonts;
 pub mod icons;
+pub mod metrics;
 pub mod motion;
 pub mod palette;
 pub mod processes;

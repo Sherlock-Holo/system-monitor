@@ -93,6 +93,14 @@ impl FileSystemsView {
                                 .into_element(),
 
                             Some(FsSortKey::Percent) => {
+                                // 这里读 `used_percent()` 来画容量条的宽度，而同行文本是
+                                // `{:.0}%` 取整：`12.1% → 12.4%` 时文本不变、`row_hash` 不变，
+                                // 该单元格就不会被重发，条形会停在旧宽度。
+                                // 当前不会 stale 是因为同一行还有「已用/可用/总量」的 bytes 列
+                                // 每秒都在变，`row_hash` 必然跟着变，连带把本单元格一起重绘——
+                                // 这是靠邻居兜住，不是靠自身保证。
+                                // 若将来把 bytes 列改成取整显示（或移除），这里必须改回追踪读取，
+                                // 否则就是第二个「树箭头不刷新」。
                                 let pct = rows_data
                                     .with_untracked(|list| {
                                         list.get(row_idx).map(|f| f.used_percent())

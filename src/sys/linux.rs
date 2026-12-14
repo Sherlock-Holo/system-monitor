@@ -54,6 +54,19 @@ impl SystemClock {
         // SAFETY: `geteuid()` 无副作用且不会失败。
         unsafe { libc::geteuid() }
     }
+
+    /// 读取当前在线 CPU 核心数（`/proc/stat` 的 `cpuN` 行数），不可读时回退为 1。
+    ///
+    /// 同步读取，供首帧预置高度与采样前快照使用：资源采样本身是异步 `spawn` 的，
+    /// 首帧渲染时拿不到它的结果，而 CPU 图例行数在首帧就要用。
+    pub fn online_core_count() -> usize {
+        fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|raw| CpuJiffies::parse_proc_stat(&raw))
+            .map(|(_, cores)| cores.len())
+            .unwrap_or(1)
+            .max(1)
+    }
 }
 
 /// 单核心或总计 CPU jiffies 快照。

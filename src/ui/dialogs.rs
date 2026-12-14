@@ -1104,7 +1104,7 @@ impl DialogHost {
                 ),
             )
             .child(
-                virtual_list(
+                list(
                     move || maps.with(Vec::len),
                     move |at| {
                         let map = maps.with(|list| list.get(at.index()).cloned());
@@ -1220,7 +1220,7 @@ impl DialogHost {
                 ),
             )
             .child(
-                virtual_list(
+                list(
                     move || files.with(Vec::len),
                     move |at| {
                         let file = files.with(|list| list.get(at.index()).cloned());

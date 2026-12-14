@@ -165,7 +165,10 @@ impl ProcessesView {
 
                 match ProcessSortKey::from_key(cell.key.as_ref()) {
                     Some(ProcessSortKey::Name) => {
-                        let item = rows_data.with_untracked(|list| list.get(row_idx).cloned());
+                        // 必须追踪读取：树上折叠/展开只改 `expanded` 与行集合，名称文本不变，
+                        // 于是 `DataTable` 的 `row_hash` 不变、不会重发该单元格，箭头就会停在旧状态。
+                        // 只有订阅 `rows_data` 本单元格才会在树结构变化时重绘（真实缺陷，非 0.9 独有）。
+                        let item = rows_data.with(|list| list.get(row_idx).cloned());
                         let ctrl_toggle = ctrl_render.clone();
 
                         if let Some(item) = item {
@@ -214,8 +217,8 @@ impl ProcessesView {
                     }
 
                     Some(ProcessSortKey::State) => {
-                        let state = rows_data
-                            .with_untracked(|list| list.get(row_idx).map(|i| i.entry.state));
+                        // 同 Name 列：状态文本可能不变而所属行改变，需追踪读取以跟随树结构。
+                        let state = rows_data.with(|list| list.get(row_idx).map(|i| i.entry.state));
 
                         let tone = match state {
                             Some(ProcessState::Running) => BadgeTone::Success,

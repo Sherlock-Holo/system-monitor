@@ -8,7 +8,7 @@ use nsh_core::Size;
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;
-use nsh_testing::{Headless, WindowedRoot};
+use nsh_testing::{Headless, Screen, WindowedRoot};
 use system_monitor::Manifest;
 use system_monitor::state::{AppController, MainTab, ThemeMode};
 use system_monitor::sys::{
@@ -16,6 +16,8 @@ use system_monitor::sys::{
     SystemClock,
 };
 use system_monitor::ui::AppShell;
+use system_monitor::ui::metrics::LINE_HEIGHT_DEADBAND_PT;
+use system_monitor::ui::resources::ResourcesView;
 
 fn seed_controller() -> AppController {
     let ctrl = AppController::new_ephemeral();
@@ -716,6 +718,69 @@ fn Seeded24CoreApp() -> impl IntoElement {
     AppShell::render(ctrl)
 }
 
+/// 预置高度守卫用的核数场景：每个核数一个组件实例，不靠全局静态量传参。
+macro_rules! seeded_cores_app {
+    ($name:ident, $cores:expr) => {
+        #[component]
+        fn $name() -> impl IntoElement {
+            let ctrl = seed_controller();
+
+            ctrl.resources.update(|snap| {
+                snap.core_count = $cores;
+                snap.cpu_cores_percent = (0..$cores).map(|i| 4.0 + (i % 9) as f64 * 3.1).collect();
+
+                for pt in &mut snap.history {
+                    pt.cpu_cores = (0..$cores).map(|_| 10.0).collect();
+                }
+            });
+
+            AppShell::render(ctrl)
+        }
+    };
+}
+
+seeded_cores_app!(Seeded8CoreApp, 8);
+seeded_cores_app!(Seeded13CoreApp, 13);
+seeded_cores_app!(Seeded36CoreApp, 36);
+
+#[component]
+fn LiveApp() -> impl IntoElement {
+    let ctrl = AppController::new_live();
+    let cores = ctrl.resources.with_untracked(|r| r.core_count);
+
+    view()
+        .flex_1()
+        .flex_col()
+        .child(AppShell::render(ctrl))
+        .child(text(format!("live-cores:{cores}")))
+}
+
+/// 探针：把 `desktop::window_state()` 报的内容宽渲染出来（用于确认预置宽度的输入
+/// 在重挂载时确实可读）。
+#[component]
+fn WindowWidthProbeApp() -> impl IntoElement {
+    use nsh_core::element::desktop;
+
+    let ctrl = seed_controller();
+    // 读在闭包里，跟随窗口模型变化重新求值（在组件体里只读一次会冻结首帧的值）。
+    let width = move || desktop::window_state().map(|state| state.content_bounds.size.width.0);
+
+    view()
+        .flex_1()
+        .flex_col()
+        .child(AppShell::render(ctrl))
+        .child(text(move || format!("probe-width:{:?}", width())))
+}
+
+/// 组件自己读到的在线核数（渲染成 `live-cores:N` 的那一行）。
+fn core_count_line(screen: &Screen) -> Option<usize> {
+    screen
+        .texts()
+        .into_iter()
+        .find_map(|t| t.trim().strip_prefix("live-cores:"))
+        .and_then(|n| n.parse().ok())
+}
+
 #[test]
 fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_desktop_motion() {
     let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
@@ -754,13 +819,34 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
     let assert_footer_inside_card = |app: &Headless, card_tid: &str, footer_tid: &str| {
         let card = tid_bounds(app, card_tid);
         let footer = tid_bounds(app, footer_tid);
+        let card_bottom = card.origin.y + card.size.height;
+        let footer_bottom = footer.origin.y + footer.size.height;
 
+        // 零容差：本轮修的就是「0.5pt 容差替真实偏差兜底」，这里同样不留余量。
+        // 卡片内边距来自整行行高，footer 贴底是布局算出来的整数，不该有小数溢出。
         assert!(
-            footer.origin.y >= card.origin.y
-                && footer.origin.y + footer.size.height
-                    <= card.origin.y + card.size.height + px(0.5),
-            "{footer_tid} ({footer:?}) must fit completely inside {card_tid} ({card:?})"
+            footer.origin.y >= card.origin.y && footer_bottom <= card_bottom,
+            "{footer_tid} ({footer:?}) must fit completely inside {card_tid} ({card:?}): \
+             footer bottom {footer_bottom:?} vs card bottom {card_bottom:?}"
         );
+    };
+
+    // 四张图表的绘图区高度都取自同一个 `chart_height` 预算，必须逐点相等：
+    // 留 1pt 容差就等于放过 0.9 的小数行高带来的 ±1pt 自激抖动（见 `src/ui/metrics.rs`）。
+    //
+    // 精确相等依赖 headless 的整数像素比（`EngineConfig` 未设 `pixel_ratio`，默认 1.0）：
+    // 那时同一个 `chart_height` 算出的四张图布局数学一致，`edges()` 量化后逐位相同。
+    // 若将来给测试配 HiDPI（1.25/1.5），不同 y 原点会把等高的两张图量化成差 1 设备像素，
+    // 这条断言会误报——届时按 `1/pixel_ratio` 放宽，不要直接改回 1.0 的绝对容差。
+    let assert_same_height = |scene: &str, named: &[(&str, Points)]| {
+        let (first_name, first) = named[0];
+
+        for (name, height) in &named[1..] {
+            assert_eq!(
+                first.0, height.0,
+                "{scene}: {name} ({height:?}) must be exactly as tall as {first_name} ({first:?})"
+            );
+        }
     };
 
     // 1) 默认 1720×999 + 24 核：三张图表绘图区等高且远高于最小值，底栏完全不被裁切，整页无需滚动。
@@ -773,13 +859,13 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
         "charts must expand dynamically with reduce_motion=false, got {:?}",
         cpu_large.size.height
     );
-    assert!(
-        (cpu_large.size.height.0 - mem_large.size.height.0).abs() <= 1.0
-            && (mem_large.size.height.0 - net_large.size.height.0).abs() <= 1.0,
-        "24-core charts must have identical plot heights: cpu={:?}, mem={:?}, net={:?}",
-        cpu_large.size.height,
-        mem_large.size.height,
-        net_large.size.height
+    assert_same_height(
+        "1720x999 with 24 cores",
+        &[
+            ("cpu", cpu_large.size.height),
+            ("mem", mem_large.size.height),
+            ("net", net_large.size.height),
+        ],
     );
     assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
     assert_footer_inside_card(&app, "mem-card", "memory-gauges");
@@ -801,15 +887,14 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
     let net_4 = stage_bounds(&app, "label:网络收发速率历史曲线");
     let disk_4 = stage_bounds(&app, "label:磁盘读写速率历史曲线");
 
-    assert!(
-        (cpu_4.size.height.0 - mem_4.size.height.0).abs() <= 1.0
-            && (mem_4.size.height.0 - net_4.size.height.0).abs() <= 1.0
-            && (net_4.size.height.0 - disk_4.size.height.0).abs() <= 1.0,
-        "all 4 expanded charts must have identical plot heights: cpu={:?}, mem={:?}, net={:?}, disk={:?}",
-        cpu_4.size.height,
-        mem_4.size.height,
-        net_4.size.height,
-        disk_4.size.height
+    assert_same_height(
+        "4 open sections at 1720x999",
+        &[
+            ("cpu", cpu_4.size.height),
+            ("mem", mem_4.size.height),
+            ("net", net_4.size.height),
+            ("disk", disk_4.size.height),
+        ],
     );
     assert_footer_inside_card(&app, "disk-card", "disk-footer");
     let disk_card_4 = tid_bounds(&app, "disk-card");
@@ -838,13 +923,13 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
         cpu_large.size.height,
         cpu_mid.size.height
     );
-    assert!(
-        (cpu_mid.size.height.0 - mem_mid.size.height.0).abs() <= 1.0
-            && (mem_mid.size.height.0 - net_mid.size.height.0).abs() <= 1.0,
-        "1120x740 24-core charts must stay equal: cpu={:?}, mem={:?}, net={:?}",
-        cpu_mid.size.height,
-        mem_mid.size.height,
-        net_mid.size.height
+    assert_same_height(
+        "1120x740 with 24 cores",
+        &[
+            ("cpu", cpu_mid.size.height),
+            ("mem", mem_mid.size.height),
+            ("net", net_mid.size.height),
+        ],
     );
     assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
     assert_footer_inside_card(&app, "mem-card", "memory-gauges");
@@ -873,13 +958,13 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
         mem_min.size.height,
         net_min.size.height
     );
-    assert!(
-        (cpu_min.size.height.0 - mem_min.size.height.0).abs() <= 1.0
-            && (mem_min.size.height.0 - net_min.size.height.0).abs() <= 1.0,
-        "840x560 charts must keep equal plot height: cpu={:?}, mem={:?}, net={:?}",
-        cpu_min.size.height,
-        mem_min.size.height,
-        net_min.size.height
+    assert_same_height(
+        "840x560 with 24 cores",
+        &[
+            ("cpu", cpu_min.size.height),
+            ("mem", mem_min.size.height),
+            ("net", net_min.size.height),
+        ],
     );
     assert_footer_inside_card(&app, "cpu-card", "cpu-legend");
     assert_footer_inside_card(&app, "mem-card", "memory-gauges");
@@ -893,17 +978,285 @@ fn resources_charts_distribute_height_dynamically_across_24_cores_and_real_deskt
     let mem_two = stage_bounds(&app, "label:内存和交换空间占用历史曲线");
     let net_two = stage_bounds(&app, "label:网络收发速率历史曲线");
     assert!(
-        mem_two.size.height > mem_min.size.height
-            && (mem_two.size.height.0 - net_two.size.height.0).abs() <= 1.0,
-        "collapsing CPU at 840x560 must expand remaining 2 charts evenly: min={:?}, mem={:?}, net={:?}",
+        mem_two.size.height > mem_min.size.height,
+        "collapsing CPU at 840x560 must expand the remaining charts: min={:?}, mem={:?}",
         mem_min.size.height,
-        mem_two.size.height,
-        net_two.size.height
+        mem_two.size.height
+    );
+    assert_same_height(
+        "840x560 after collapsing CPU",
+        &[("mem", mem_two.size.height), ("net", net_two.size.height)],
     );
     let disk_card_two = tid_bounds(&app, "disk-card");
     assert!(
         disk_card_two.origin.y + disk_card_two.size.height <= px(560.0),
         "2 open sections must fit inside 840x560 without scrolling: {disk_card_two:?}"
+    );
+}
+
+#[test]
+fn resources_presets_match_measured_heights_across_core_counts() {
+    // `ResourcesLayout::new()` 预置的头部/页脚高度只用于首帧估算。
+    // 不变量：预置值必须落在实测值 ±`metrics::LINE_HEIGHT_DEADBAND_PT` 之内，
+    // 否则首帧布局回调会把它当真实变化补写 → `chart_height()` 的 `fixed_h` 变 →
+    // 四张图高度全变 → 首帧内多一轮四图布局 + 光栅化（实测画布挂载数不增加，
+    // NSH 在首帧呈现前吸收）。该偏差发生在起始帧，`collapsing_and_expanding_*`
+    // 的计数从按下之后才开始，守不住它，所以单独断言。
+    //
+    // 前提：headless 首帧按 manifest 的默认窗口宽（1720pt）排版，`config.viewport`
+    // 不参与首帧，所以这里只遍历核数、不改窗口宽；核数用各组件实例的同步初值，
+    // 不依赖 `new_live` 的异步采样。
+    fn assert_presets<C: Component<Props = ()>>(cores: usize) {
+        let (w, h) = (1720.0_f32, 999.0_f32);
+        let root = Manifest::DATA.root::<WindowedRoot<C>>();
+        let mut config = EngineConfig::new(root);
+        config.viewport = Size::new(px(w), px(h));
+        config.environment.idiom = Idiom::Desktop;
+        config.environment.os = Os::Linux;
+
+        let mut app = Headless::start(config).expect("headless starts");
+        app.first_render().expect("first render");
+        app.wait_for("CPU1").expect("CPU legend visible");
+
+        // 按 `label:` 找唯一视图（卡片标题栏）。
+        let measured_label = |app: &Headless, selector: &str| {
+            let id = app.screen().id(selector).expect(selector);
+
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.id == id)
+                .expect(selector)
+                .bounds
+                .size
+                .height
+                .0
+        };
+
+        // 按 `test_id` 找第一个匹配（x 轴页脚每张图一个，高度相同）。
+        let measured_test_id = |app: &Headless, tid: &str| {
+            app.screen()
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.test_id.as_deref() == Some(tid))
+                .unwrap_or_else(|| panic!("{tid} is laid out"))
+                .bounds
+                .size
+                .height
+                .0
+        };
+
+        let scene = format!("{cores} cores @ {w}x{h}");
+        let assert_gap = |name: &str, actual: f32, preset: f32| {
+            assert!(
+                (actual - preset).abs() <= LINE_HEIGHT_DEADBAND_PT,
+                "{scene}: {name} measures {actual}pt but the preset is {preset}pt: \
+             a gap wider than {LINE_HEIGHT_DEADBAND_PT}pt makes the first layout pass rewrite \
+             the signal, adding a full layout + raster pass for all four charts inside frame 1"
+            );
+        };
+
+        for selector in [
+            "label:CPU",
+            "label:内存和交换空间",
+            "label:网络",
+            "label:磁盘",
+        ] {
+            assert_gap(
+                selector,
+                measured_label(&app, selector),
+                ResourcesView::PRESET_HEADER_H,
+            );
+        }
+
+        // CPU 图例是唯一随核数变行的页脚：预置值必须与当前场景的派生值一致。
+        assert_gap(
+            "cpu-legend",
+            measured_test_id(&app, "cpu-legend"),
+            ResourcesView::cpu_legend_footer_height(cores, w),
+        );
+        assert_gap(
+            "memory-gauges",
+            measured_test_id(&app, "memory-gauges"),
+            ResourcesView::PRESET_MEM_FOOTER_H,
+        );
+        assert_gap(
+            "network-footer",
+            measured_test_id(&app, "network-footer"),
+            ResourcesView::PRESET_NET_FOOTER_H,
+        );
+        assert_gap(
+            "x-axis-footer",
+            measured_test_id(&app, "x-axis-footer"),
+            ResourcesView::PRESET_X_FOOTER_H,
+        );
+
+        // 磁盘卡默认收起，展开后才有页脚。
+        app.press("label:磁盘").expect("expand disk card");
+        app.wait_for("读取 117.2 KiB/s（累计 8.6 GiB）")
+            .expect("disk footer visible");
+
+        assert_gap(
+            "disk-footer",
+            measured_test_id(&app, "disk-footer"),
+            ResourcesView::PRESET_DISK_FOOTER_H,
+        );
+    }
+
+    // 2 / 8 / 13 / 24 / 36 核：覆盖单行、跨 12 个/行边界、两行、三行。
+    assert_presets::<SeededApp>(2);
+    assert_presets::<Seeded8CoreApp>(8);
+    assert_presets::<Seeded13CoreApp>(13);
+    assert_presets::<Seeded24CoreApp>(24);
+    assert_presets::<Seeded36CoreApp>(36);
+}
+
+#[test]
+fn live_controller_seeds_online_cores_before_first_frame() {
+    // 生产路径（`AppController::new_live()`）的首帧：核数必须同步就绪，
+    // 不依赖异步资源采样落库；否则预置高度按 1 核算出 18pt，首帧实测按真实核数
+    // 排出来的图例高度会偏离超过死区，首帧多跑一轮四图布局 + 光栅化。
+    let root = Manifest::DATA.root::<WindowedRoot<LiveApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1720.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    app.first_render().expect("first render");
+    // 断言比较的是**组件自己读到的那个核数**（它已渲染成 `live-cores:N`），
+    // 不在测试侧重算一遍 `/proc/stat`：两次独立读取之间发生 CPU hotplug
+    //（容器 cpuset 变化）就会让两者不等，测试变成偶发。
+    app.wait_until("the core count line", Duration::from_secs(5), |screen| {
+        core_count_line(screen).is_some()
+    })
+    .expect("the app renders its own online core count");
+    let online = core_count_line(app.screen()).expect("the app's own online core count");
+    app.wait_for("CPU1").expect("CPU legend visible");
+
+    let legend_h = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("cpu-legend"))
+        .expect("cpu-legend is laid out")
+        .bounds
+        .size
+        .height
+        .0;
+    let preset = ResourcesView::cpu_legend_footer_height(online, 1720.0);
+
+    assert!(
+        (legend_h - preset).abs() <= LINE_HEIGHT_DEADBAND_PT,
+        "{online} online cores: cpu-legend measures {legend_h}pt but the first-frame preset is \
+         {preset}pt (gap wider than {LINE_HEIGHT_DEADBAND_PT}pt)"
+    );
+}
+
+#[test]
+fn window_state_reports_the_current_content_width() {
+    // 预置宽度的第一优先来源是 `desktop::window_state().content_bounds`：
+    // 资源页每次 tab 切换都会重挂载，那时必须能读到**当前**窗口宽（而不是 manifest 默认宽）。
+    // 这条测试证明这个输入在挂载时可读且在 resize 后跟随。
+    let root = Manifest::DATA.root::<WindowedRoot<WindowWidthProbeApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1720.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    app.first_render().expect("first render");
+    app.wait_until("the window width", Duration::from_secs(5), |screen| {
+        screen
+            .texts()
+            .iter()
+            .any(|t| t.trim().starts_with("probe-width:"))
+    })
+    .expect("the window model reports a content width");
+
+    let width_of = |app: &Headless| -> String {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.trim().starts_with("probe-width:"))
+            .expect("the width line")
+            .trim()
+            .to_owned()
+    };
+
+    app.set_viewport(Size::new(px(840.0), px(999.0)))
+        .expect("resize viewport to 840x999");
+    app.wait_until("the resized window width", Duration::from_secs(5), |_| true)
+        .expect("a frame");
+
+    let text = width_of(&app);
+
+    assert!(
+        text.contains("840"),
+        "after resizing to 840pt the window model must report it: {text}"
+    );
+}
+
+#[test]
+fn remounted_resources_view_lays_out_at_the_current_window_width() {
+    // 资源页会被重挂载：`AppShell::main_body` 用 `each` 按 tab 做 key，切走再切回
+    // 就是新建一份 `ResourcesLayout`，预置宽度重新算一遍。这条测试把「窗口已拖窄后
+    // 重挂载」这个场景跑出来，断言最终布局用的是当前窗口宽（840）而不是 manifest 宽（1720）。
+    //
+    // 注意它**不能**证明预置宽度取对了：headless 会把重挂载那一帧里的多轮布局合并，
+    // 只报最后一轮的 `Frame`——我实测过把 `preset_viewport_width` 改成恒回退 manifest 宽，
+    // 这条测试的观测值完全不变。预置宽度的**取值顺序**由
+    // `resources::tests::preset_width_prefers_the_window_over_the_manifest` 守着；
+    // 「预置错了会多一轮布局」属于首帧内部代价，headless 观测不到（`chart_height()` 在
+    // 首轮 `viewport_h <= 1.0` 时直接返回 `DEFAULT_CHART_HEIGHT`，也不暴露预置值）。
+    let root = Manifest::DATA.root::<WindowedRoot<Seeded24CoreApp>>();
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(px(1720.0), px(999.0));
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.os = Os::Linux;
+
+    let mut app = Headless::start(config).expect("headless starts");
+    app.first_render().expect("first render");
+    app.wait_for("CPU24").expect("24-core legend visible");
+
+    // 只把宽度拖窄到 840（高度保持 999）：图例折成 5 行，资源页仍挂载着，
+    // 走的是 `on_layout`（这部分本来就对）。高度留着 999 是为了让图表高度
+    // 不被 `MIN_CHART_HEIGHT` 夹死——夹死后预置值对不对都量不出来。
+    app.set_viewport(Size::new(px(840.0), px(999.0)))
+        .expect("resize viewport to 840x999");
+    app.wait_for("CPU24").expect("24-core legend still mounted");
+
+    let legend_h = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("cpu-legend"))
+            .expect("cpu-legend is laid out")
+            .bounds
+            .size
+            .height
+            .0
+    };
+    let narrow_h = legend_h(&app);
+
+    // 切走再切回：资源页被 dispose 后重建。
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("process row visible");
+    app.press("资源(R)").expect("switch back to resources tab");
+    app.wait_for("CPU24").expect("24-core legend visible again");
+
+    let remounted_h = legend_h(&app);
+    let preset = ResourcesView::cpu_legend_footer_height(24, 840.0);
+
+    assert!(
+        (remounted_h - narrow_h).abs() <= LINE_HEIGHT_DEADBAND_PT,
+        "a remounted resources view at 840pt must lay out as narrow as before: \
+         cpu-legend measures {remounted_h}pt after remount, {narrow_h}pt before"
+    );
+    assert!(
+        (remounted_h - preset).abs() <= LINE_HEIGHT_DEADBAND_PT,
+        "remounted at 840pt: cpu-legend measures {remounted_h}pt but the preset for 840pt is \
+         {preset}pt"
     );
 }
 
@@ -1159,6 +1512,15 @@ fn collapsed_sections_skip_scroll_animation_and_canvas_updates_on_new_sample() {
 }
 
 #[component]
+fn ProcessTreeApp() -> impl IntoElement {
+    let ctrl = seed_controller();
+    ctrl.set_tab(MainTab::Processes);
+    ctrl.show_dependencies.set(true);
+
+    AppShell::render(ctrl)
+}
+
+#[component]
 fn ProcessShortcutsAndReorderApp() -> impl IntoElement {
     let ctrl = seed_controller();
     ctrl.set_tab(MainTab::Processes);
@@ -1211,6 +1573,69 @@ fn process_shortcuts_and_reorder_preserve_process_identity() {
     app.wait_for("确定要对「gnome-shell」(PID 1537) 执行结束进程吗？")
         .expect("must target locked gnome-shell identity, not reordered row 0");
     app.press("取消").expect("cancel");
+}
+
+#[test]
+fn process_tree_toggle_repaints_the_parent_chevron() {
+    // 名称列的自定义单元格必须在树结构变化时重绘：折叠只改 `expanded` 与行集合，
+    // 名称文本不变，`DataTable` 的 `row_hash` 因此不变；若单元格用 `with_untracked`
+    // 读取行数据，箭头会停在旧状态（本仓修过这个缺陷）。
+    let mut app = start_with::<ProcessTreeApp>();
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("gnome-shell visible");
+    app.wait_for("electron")
+        .expect("child process visible when expanded");
+
+    app.press("label:折叠子进程")
+        .expect("collapse the gnome-shell subtree");
+    app.wait_for_gone("electron", Duration::from_secs(2))
+        .expect("child row leaves the list when collapsed");
+
+    // 箭头必须跟着翻回「展开子进程」，否则说明父行没有重绘。
+    app.press("label:展开子进程")
+        .expect("chevron flipped back to expand and is pressable");
+    app.wait_for("electron")
+        .expect("child row returns when expanded again");
+}
+
+#[test]
+fn tab_moves_focus_out_of_the_process_table_when_cells_do_not_select() {
+    // 0.9 改了 `DataTable` 的键位：`tab`/`shift+tab` 只在还有单元格可去时才绑定
+    // （`tab_edges`），`cellRangeSelectable` 才绑 `shift+arrows`。本仓未开
+    // `cell_selectable`，因此 Tab 必须把焦点交给下一个控件、不再被表格吞掉。
+    // 判据：表格持有焦点时 Escape 清空选择（工具栏「结束进程」由可用变禁用）；
+    // Tab 之后表格不再吃 Escape，选择保持不变。
+    let mut app = start_with::<ProcessTreeApp>();
+    app.press("进程(P)").expect("switch to processes tab");
+    app.wait_for("gnome-shell").expect("process visible");
+
+    let row_actions_enabled = |app: &Headless| {
+        app.screen()
+            .enabled("结束进程")
+            .expect("the end-process button is on screen")
+    };
+
+    app.press("gnome-shell").expect("select the row");
+    assert!(
+        row_actions_enabled(&app),
+        "a selected row enables the process actions"
+    );
+
+    // 表格自己吃掉 Escape：清掉选择。
+    app.press_key("escape").expect("escape in the table");
+    assert!(
+        !row_actions_enabled(&app),
+        "Escape in the focused table clears the selection"
+    );
+
+    app.press("gnome-shell").expect("select the row again");
+    app.press_key("tab").expect("tab");
+    app.press_key("escape")
+        .expect("escape after the focus moved on");
+    assert!(
+        row_actions_enabled(&app),
+        "after Tab the table no longer takes Escape, so the selection stays"
+    );
 }
 
 #[test]

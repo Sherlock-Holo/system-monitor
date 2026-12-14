@@ -349,9 +349,18 @@ pub struct AppController {
 
 impl AppController {
     /// 创建带实时后台采样器的控制器（用于桌面运行）。
+    ///
+    /// 初始快照的 `core_count` 同步取 `/proc/stat` 的在线核数：首帧渲染时资源采样
+    /// 还是默认值 1，而 CPU 图例行数（预置高度）在首帧就要用真实核数。
     pub fn new_live() -> Self {
         let mut controller = Self::new_ephemeral();
         controller.live = true;
+        let cores = SystemClock::online_core_count();
+
+        controller.resources.update(|snap| {
+            snap.core_count = cores;
+            snap.cpu_cores_percent = vec![0.0; cores];
+        });
 
         controller.refresh_all_now();
         controller.start_sampling_loops();

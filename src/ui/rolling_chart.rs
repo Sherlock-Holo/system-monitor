@@ -5,6 +5,7 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 
 use super::controls::Controls;
+use super::metrics;
 use super::motion::MotionTokens;
 use super::palette::Palette;
 
@@ -95,7 +96,7 @@ impl RollingChart {
             };
 
             let next = match measured_w.get() {
-                Some((local, at_pw)) if (pw - at_pw).abs() <= 0.5 && local > 1.0 => local,
+                Some((local, at_pw)) if !metrics::extent_changed(pw, at_pw) && local > 1.0 => local,
 
                 _ => est,
             };
@@ -253,10 +254,11 @@ impl RollingChart {
                     let est = (at_pw - width_deduction).max(0.0);
                     let needs_update = match measured_w.get_untracked() {
                         Some((old_w, old_pw)) => {
-                            (old_w - next_w).abs() > 0.5 || (old_pw - at_pw).abs() > 0.5
+                            metrics::extent_changed(old_w, next_w)
+                                || metrics::extent_changed(old_pw, at_pw)
                         }
 
-                        None => (next_w - est).abs() > 0.5,
+                        None => metrics::extent_changed(next_w, est),
                     };
 
                     if needs_update {
@@ -299,7 +301,7 @@ impl RollingChart {
                         .on_layout(move |b: &Bounds<Points>| {
                             let next_tw = b.size.width.0.max(0.0);
 
-                            if (tip_w.get_untracked() - next_tw).abs() > 0.5 {
+                            if metrics::extent_changed(tip_w.get_untracked(), next_tw) {
                                 tip_w.set(next_tw);
                             }
                         })

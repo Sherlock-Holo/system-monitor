@@ -10,14 +10,18 @@ members = ["crates/nsh-csd", "crates/nsh-manifest", "crates/nsh-manifest-macros"
 [dependencies]
 env_logger = "0.11.12"
 libc = "0.2.191"
-nsh-base = { version = "0.8.1", default-features = false, features = ["plot"] }
-nsh-core = "0.8.1"
+# `default-features = false`：本仓只用 `plot`（资源页曲线/环形图）。
+# 注意 `nsh-core` 的 `webp`/`gif` 解码能力并非「不需要」，而是由 `nsh-platform-gpui` 的
+# `animation` feature 传递打开（Linux/macOS/Windows 均如此，见其 Cargo.toml）；
+# 图形管线里 `image/webp` 一定在，这里不重复声明只是避免同一能力写两处。
+nsh-base = { version = "0.9.0", default-features = false, features = ["plot"] }
+nsh-core = "0.9.0"
 nsh-manifest = { version = "0.1.0", path = "crates/nsh-manifest" }
-nsh-platform-gpui = { version = "0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-gpui = { version = "0.9.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 nsh-csd = { version = "0.1.0", path = "crates/nsh-csd" }
 
 [dev-dependencies]
-nsh-engine = { version = "0.8.1", default-features = false }
-nsh-testing = { version = "0.8.1", default-features = false }
+nsh-engine = { version = "0.9.0", default-features = false }
+nsh-testing = { version = "0.9.0", default-features = false }

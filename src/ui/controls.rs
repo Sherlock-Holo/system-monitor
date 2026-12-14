@@ -19,6 +19,7 @@ use nsh_core::text_edit;
 
 use super::fonts::Fonts;
 use super::icons::IconKind;
+use super::metrics;
 use super::motion::MotionTokens;
 use super::palette::Palette;
 use crate::state::SortSpec;
@@ -143,6 +144,9 @@ impl BadgeTone {
 pub struct Controls;
 
 impl Controls {
+    /// 折叠分组标题栏的实测高度（0.9 下 13.5pt 标题 + `py_1p5` = 29pt）。
+    pub const COLLAPSIBLE_HEADER_HEIGHT: f32 = 29.0;
+
     /// 应用标准文本按钮（含悬停、按压缩放、焦点环与禁用态）。
     pub fn action_button(
         label: impl IntoReactive<SharedString>,
@@ -645,7 +649,8 @@ impl Controls {
             header = header.on_layout(move |b: &Bounds<Points>| {
                 let next_h = b.size.height.0.max(0.0);
 
-                if (h_sig.get_untracked() - next_h).abs() > 0.5 {
+                // 头部高度参与资源页的图表高度预算，与页脚同一量测口径（见 `metrics`）。
+                if metrics::line_height_changed(h_sig.get_untracked(), next_h) {
                     h_sig.set(next_h);
                 }
             });

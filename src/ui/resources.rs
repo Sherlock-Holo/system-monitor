@@ -10,17 +10,20 @@
 use std::rc::Rc;
 
 use nsh_base::plot::{AppearKey, ColorScale, OrdinalScale, pie, plot};
+use nsh_core::element::desktop;
 use nsh_core::element::{RowAccessor, RowText, Rows};
 use nsh_core::geometry::Radians;
 use nsh_core::prelude::*;
 
 use super::controls::{Controls, LegendSize};
 use super::icons::IconKind;
+use super::metrics;
 use super::motion::MotionTokens;
 use super::palette::Palette;
 use super::rolling_chart::{
     ChartCurveMode, ChartSeries, ChartYTick, RollingChart, RollingChartFrame, RollingChartSpec,
 };
+use crate::Manifest;
 use crate::state::AppController;
 use crate::sys::TelemetryFormat;
 
@@ -41,48 +44,64 @@ struct ResourcesLayout {
 }
 
 impl ResourcesLayout {
-    fn new() -> Self {
+    /// **不变量**：预置值必须落在实测值 ±[`metrics::LINE_HEIGHT_DEADBAND_PT`] 之内。
+    fn new(cores: usize, viewport_w: f32) -> Self {
         Self {
+            // 预置各分组头部/页脚高度：这些值只用于首帧估算，避免首帧先按 0 排版再跳一次。
+            //
+            // 除 CPU 图例页脚外，其余页脚高度与数据无关；CPU 图例行数随核数与首帧宽度变
+            //（图例为 `flex_wrap` 的定宽项），所以它的预置值由
+            // [`ResourcesView::cpu_legend_footer_height`] 派生而不是常量。
+            //
+            // 首帧之后出现的偏差（例如用户把窗口拖窄导致图例多排一行）是**真实布局变化**，
+            // 由 `on_layout` 正常写入，不属于预置值要吸收的量化噪声。
+            //
+            // 首帧偏差的实测代价：`chart_height()` 的 `fixed_h` 变 → 四张图高度全变 →
+            // 首帧内多一轮四图布局 + 光栅化（实测画布挂载数不增加，NSH 在首帧呈现前吸收）。
+            //
+            // 改动 `collapsible_section` 的内边距/字号、或任一页脚的内容行高时，必须同步这些常量。
             viewport_w: signal(0.0),
             viewport_h: signal(0.0),
-            cpu_header_h: signal(31.0),
-            mem_header_h: signal(31.0),
-            net_header_h: signal(31.0),
-            disk_header_h: signal(31.0),
-            cpu_footer_h: signal(24.0),
-            mem_footer_h: signal(46.0),
-            net_footer_h: signal(36.0),
-            disk_footer_h: signal(15.0),
-            x_footer_h: signal(16.0),
+            cpu_header_h: signal(ResourcesView::PRESET_HEADER_H),
+            mem_header_h: signal(ResourcesView::PRESET_HEADER_H),
+            net_header_h: signal(ResourcesView::PRESET_HEADER_H),
+            disk_header_h: signal(ResourcesView::PRESET_HEADER_H),
+            cpu_footer_h: signal(ResourcesView::cpu_legend_footer_height(cores, viewport_w)),
+            mem_footer_h: signal(ResourcesView::PRESET_MEM_FOOTER_H),
+            net_footer_h: signal(ResourcesView::PRESET_NET_FOOTER_H),
+            disk_footer_h: signal(ResourcesView::PRESET_DISK_FOOTER_H),
+            x_footer_h: signal(ResourcesView::PRESET_X_FOOTER_H),
         }
     }
 
+    /// 记录文本行高派生的实测高度：口径见 [`metrics::line_height_changed`]。
     fn measure_height(target: Signal<f32>) -> impl Fn(&Bounds<Points>) + 'static {
         move |b: &Bounds<Points>| {
             let next = b.size.height.0.max(0.0);
 
-            if (target.get_untracked() - next).abs() > 0.5 {
+            if metrics::line_height_changed(target.get_untracked(), next) {
                 target.set(next);
             }
         }
     }
 
-    fn measure_viewport(&self) -> impl Fn(&Bounds<Points>) + 'static {
-        let w_sig = self.viewport_w;
-        let h_sig = self.viewport_h;
-
+    /// 记录连续几何量（视口宽高）：口径见 [`metrics::extent_changed`]。
+    fn measure_size(w: Signal<f32>, h: Signal<f32>) -> impl Fn(&Bounds<Points>) + 'static {
         move |b: &Bounds<Points>| {
-            let next_w = b.size.width.0.max(0.0);
-            let next_h = b.size.height.0.max(0.0);
+            let (next_w, next_h) = (b.size.width.0.max(0.0), b.size.height.0.max(0.0));
 
-            if (w_sig.get_untracked() - next_w).abs() > 0.5 {
-                w_sig.set(next_w);
+            if metrics::extent_changed(w.get_untracked(), next_w) {
+                w.set(next_w);
             }
 
-            if (h_sig.get_untracked() - next_h).abs() > 0.5 {
-                h_sig.set(next_h);
+            if metrics::extent_changed(h.get_untracked(), next_h) {
+                h.set(next_h);
             }
         }
+    }
+
+    fn measure_viewport(&self) -> impl Fn(&Bounds<Points>) + 'static {
+        Self::measure_size(self.viewport_w, self.viewport_h)
     }
 
     fn width_deduction(right_gutter: Points) -> f32 {
@@ -180,8 +199,132 @@ impl ResourcesView {
     const DEFAULT_CHART_HEIGHT: f32 = 140.0;
     const COMPACT_TICKS_THRESHOLD: f32 = 96.0;
 
+    /// 折叠卡标题栏的预置高度（首帧估算用，见 [`ResourcesLayout::new`] 的不变量）。
+    pub const PRESET_HEADER_H: f32 = Controls::COLLAPSIBLE_HEADER_HEIGHT;
+    /// CPU 图例每项宽度（与 `cpu_legend` 的 `.w(px(130.0))` 一致）。
+    const LEGEND_ITEM_W: f32 = 130.0;
+    /// CPU 图例项间水平间距（`gap_x_1p5`）。
+    const LEGEND_COL_GAP: f32 = 6.0;
+    /// CPU 图例单行高度（12pt 文本 + `py_0p5`，0.9 下实测 18pt）。
+    const LEGEND_ROW_H: f32 = 18.0;
+    /// CPU 图例行间距的额外量：行高 18pt 之外，`gap_y_0p5` 的 2pt 与行内上下内边距的
+    /// 0.5pt 余量（实测整距 20.5pt）。这个 0.5 没有解析来源，是从实测反推的：
+    /// 改动图例项的 `py_0p5`/行高/`gap_y` 之后必须重测下面
+    /// [`ResourcesView::cpu_legend_footer_height`] 的实测表。
+    const LEGEND_ROW_GAP: f32 = 2.5;
+    /// CPU 图例可用宽度 = 视口宽 − 卡片内容区两侧占宽（实测 52pt）。
+    ///
+    /// 构成可逐项复核（`legend_w = 1668 = 1720 − 52`）：
+    /// 窗口壳边框 1×2 + 页面 `px_3` 12×2 + 卡片边框 1×2 + 卡片内容 `px_3` 12×2
+    /// = 2 + 24 + 2 + 24 = 52pt。
+    ///
+    /// 开头那 2pt 只在 **Linux 且普通窗口**下存在：`shell.rs` 里 Linux 专用的
+    /// `linux-window-chrome` 边框按 `state.mode == Normal` 在 1pt / 0pt 之间切
+    ///（非 Linux 平台没有这层边框，最大化/全屏时也是 0）。预置值只服务首帧与重挂载，
+    /// 那时窗口必然是窗口化且非最大化，所以这里按 2pt 取值；若将来把这个常量用到
+    /// 别的形态（全屏、其它平台），该 2pt 必须按 0 计。
+    const LEGEND_CHROME_W: f32 = 52.0;
+    /// 内存卡页脚（两个环形仪表盘）的预置高度。
+    pub const PRESET_MEM_FOOTER_H: f32 = 49.0;
+    /// 网络卡页脚（两行速率 + 累计）的预置高度。
+    pub const PRESET_NET_FOOTER_H: f32 = 34.0;
+    /// 磁盘卡页脚（单行读写汇总）的预置高度。
+    pub const PRESET_DISK_FOOTER_H: f32 = 14.0;
+    /// x 轴刻度行的预置高度。
+    pub const PRESET_X_FOOTER_H: f32 = 15.0;
+
+    /// 预置宽度：优先取**当前窗口内容宽**，取不到（应用第一次挂载，环境里还没有
+    /// `window_state`）再回退到 manifest 默认宽并按主显示器可用宽夹小。
+    ///
+    /// 两条路径都需要，因为资源页会被重挂载：`AppShell::main_body` 用 `each` 按 tab 做 key，
+    /// 切到别的 tab 再切回来就是**新建**一份 `ResourcesLayout`，预置值会重新算一遍。
+    /// 那时窗口可能早已被拖窄，若仍按 manifest 宽算，预置值必然偏离实测（840pt 下 24 核：
+    /// 预置 39pt vs 实测 100pt）。`window_state().content_bounds` 是当前窗口的内容区，
+    /// 重挂载时已经是实际值（实测：首次挂载读到 `None`，窗口拖窄后重挂载读到 `840`）。
+    ///
+    /// 首次挂载时改用 manifest 默认宽，并按主显示器可用宽夹小：真实 GPUI 窗口按
+    /// `nsh.json` 的 `defaultSize` 居中开窗，`Bounds::centered` 取 `size.min(visible_bounds)`，
+    /// 小屏首帧实宽是显示器宽而不是 1720；`displays()` 若尚未上报则退回 manifest 宽，
+    /// 该情形由 `on_layout` 正常写入。不能用渲染期的 `window()`：headless 首帧按 manifest
+    /// 的默认窗口宽排版，而 `window()` 已返回 `EngineConfig::viewport`，两者可能不同
+    ///（实测 840 vs 1720），会在小窗首帧算出偏大的预置值。
+    fn preset_viewport_width() -> f32 {
+        let window_w =
+            untracked(|| desktop::window_state().map(|state| state.content_bounds.size.width.0));
+        let display_w = untracked(|| {
+            let displays = desktop::displays();
+
+            displays
+                .iter()
+                .find(|d| d.primary)
+                .or_else(|| displays.first())
+                .map(|d| d.visible_bounds.size.width.0)
+        });
+
+        Self::preset_width(window_w, Manifest::window_size().0 as f32, display_w)
+    }
+
+    /// 预置宽度的取值顺序（纯函数，便于单测）：
+    /// 1. 当前窗口内容宽（重挂载时已是被拖窄后的实际值）；
+    /// 2. 否则 manifest 默认宽按主显示器可用宽夹小；
+    /// 3. 显示器未知或上报宽度不为正（`0`、负值：平台还没量出来）时用 manifest 宽。
+    ///
+    /// 第 1 支**刻意不夹显示器**：窗口宽本身就是实际布局宽（真实 GPUI 的窗口由
+    /// `Bounds::centered` 夹在屏内），再夹一层只会把「用户把窗口拖到跨屏」这类真实
+    /// 布局读窄。第 2 支要夹，是因为那里用的是 manifest 的期望宽、还没有真实窗口。
+    fn preset_width(window_w: Option<f32>, manifest_w: f32, display_w: Option<f32>) -> f32 {
+        if let Some(w) = window_w.filter(|w| *w > 0.0) {
+            return w;
+        }
+
+        display_w
+            .filter(|w| *w > 0.0)
+            .map_or(manifest_w, |w| manifest_w.min(w))
+    }
+
+    /// CPU 卡页脚的预置高度：**随核数与预置视口宽派生**，不是一个常量。
+    ///
+    /// 图例是 `flex_wrap` 的定宽项（每项 130pt + 6pt 间距），行数 = ⌈核数 / 每行个数⌉，
+    /// 而每行个数由可用宽度决定。宽度输入取 [`Self::preset_viewport_width`]：
+    /// 已挂载过就取当前窗口内容宽；首次挂载取 manifest 默认宽（并按显示器夹小）；
+    /// 用户之后拖窄窗口属于**真实布局变化**，由 `on_layout` 写入。
+    ///
+    /// 默认窗口宽（1720pt）实测（`legend_h`）：
+    ///
+    /// | 核数 | 行数 | 实测 |
+    /// |---|---|---|
+    /// | 1–12 | 1 | 18 |
+    /// | 13–24 | 2 | 39 |
+    /// | 25–36 | 3 | 59 |
+    /// | 37–48 | 4 | 79 |
+    /// | 49–60 | 5 | 100 |
+    /// | 61–72 | 6 | 120 |
+    ///
+    /// 宽度变化实测（24 核）：1720 → 39（2 行）、1366 → 59（3 行）、1120 → 79（4 行，公式 79.5）、
+    /// 840 → 100（5 行）。公式复现上表，误差 ≤ 0.5pt（落在
+    /// [`metrics::LINE_HEIGHT_DEADBAND_PT`] 内），边界值由
+    /// `tests::legend_footer_height_follows_the_wrapped_row_count` 与
+    /// `tests::legend_footer_height_follows_the_preset_viewport_width` 钉住。
+    pub fn cpu_legend_footer_height(cores: usize, viewport_w: f32) -> f32 {
+        let avail = (viewport_w - Self::LEGEND_CHROME_W).max(Self::LEGEND_ITEM_W);
+        let per_row = (((avail + Self::LEGEND_COL_GAP)
+            / (Self::LEGEND_ITEM_W + Self::LEGEND_COL_GAP))
+            .floor() as usize)
+            .max(1);
+        let rows = cores.max(1).div_ceil(per_row);
+
+        Self::LEGEND_ROW_H
+            + rows.saturating_sub(1) as f32 * (Self::LEGEND_ROW_H + Self::LEGEND_ROW_GAP)
+    }
+
     pub fn render(controller: AppController) -> impl IntoElement {
-        let layout = ResourcesLayout::new();
+        // 预置值由核数（图例行数）与预置视口宽共同派生：
+        // 核数在 `new_live()` 里同步读 `/proc/stat` 置入初始快照，不依赖异步采样；
+        // 宽度取当前窗口内容宽（重挂载时已是被拖窄后的实际值），首次挂载回退 manifest 宽。
+        // 之后同一份布局对象的窗口尺寸变化是真实布局变化，由 `on_layout` 写入，不参与预置。
+        let cores = untracked(|| controller.resources.with(|r| r.core_count));
+        let viewport_w = Self::preset_viewport_width();
+        let layout = ResourcesLayout::new(cores, viewport_w);
         let chart_h = layout.chart_height(controller.clone());
 
         scroll()
@@ -1329,6 +1472,7 @@ impl ResourcesView {
 
     fn time_x_footer(controller: AppController, x_footer_h: Signal<f32>) -> impl IntoElement {
         view()
+            .test_id("x-axis-footer")
             .w_full()
             .flex_row()
             .items_center()
@@ -1409,5 +1553,104 @@ impl ResourcesView {
         } else {
             format!("{secs} 秒")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 实测值（默认窗口宽 1720pt 下 `cpu-legend` 的布局高），见
+    /// [`ResourcesView::cpu_legend_footer_height`] 的表格。
+    #[test]
+    fn legend_footer_height_follows_the_wrapped_row_count() {
+        for (cores, measured) in [
+            (1, 18.0),
+            (12, 18.0),
+            (13, 39.0),
+            (24, 39.0),
+            (36, 59.0),
+            (48, 79.0),
+            (60, 100.0),
+            (72, 120.0),
+        ] {
+            let preset = ResourcesView::cpu_legend_footer_height(cores, 1720.0);
+
+            assert!(
+                (preset - measured).abs() <= metrics::LINE_HEIGHT_DEADBAND_PT,
+                "{cores} cores: preset {preset}pt must stay within {}pt of the measured {measured}pt",
+                metrics::LINE_HEIGHT_DEADBAND_PT
+            );
+        }
+    }
+
+    /// 实测值：24 核在 1720 / 1366 / 1120 / 840 宽下的图例布局高。
+    /// 1366 是真实小屏被 `centered` 夹小后的首帧宽；1120/840 是用户拖窄（或重挂载时窗口已窄）的宽度。
+    #[test]
+    fn legend_footer_height_follows_the_preset_viewport_width() {
+        for (width, measured) in [
+            (1720.0, 39.0),
+            (1366.0, 59.0),
+            (1120.0, 79.0),
+            (840.0, 100.0),
+        ] {
+            let preset = ResourcesView::cpu_legend_footer_height(24, width);
+
+            assert!(
+                (preset - measured).abs() <= metrics::LINE_HEIGHT_DEADBAND_PT,
+                "24 cores @ {width}pt: preset {preset}pt must stay within {}pt of the measured {measured}pt",
+                metrics::LINE_HEIGHT_DEADBAND_PT
+            );
+        }
+    }
+
+    /// 预置宽度的取值顺序：当前窗口内容宽优先；其次 manifest 宽按显示器夹小；显示器未知或
+    /// 宽度不为正时按 manifest 宽。资源页每次 tab 切换都会重挂载，这条顺序保证重挂载时
+    /// 用的是已经拖窄过的窗口宽，而不是 manifest 的默认宽。
+    #[test]
+    fn preset_width_prefers_the_window_over_the_manifest() {
+        let manifest = Manifest::window_size().0 as f32;
+
+        // 重挂载：窗口已被拖窄到 840，显示器仍是 1920 —— 取窗口宽，不夹显示器、不回 manifest。
+        assert_eq!(
+            ResourcesView::preset_width(Some(840.0), manifest, Some(1920.0)),
+            840.0
+        );
+        // 首次挂载：窗口模型还没上报内容宽，退到「manifest 按显示器夹小」。
+        assert_eq!(
+            ResourcesView::preset_width(None, manifest, Some(1366.0)),
+            1366.0
+        );
+        assert_eq!(
+            ResourcesView::preset_width(None, manifest, Some(1920.0)),
+            manifest
+        );
+        // 显示器也没上报：manifest 宽。
+        assert_eq!(ResourcesView::preset_width(None, manifest, None), manifest);
+        // 上报的窗口宽 / 显示器宽不为正（平台还没量出来）：各自都不能被采用。
+        assert_eq!(
+            ResourcesView::preset_width(Some(0.0), manifest, Some(1920.0)),
+            manifest
+        );
+        assert_eq!(
+            ResourcesView::preset_width(Some(-1.0), manifest, Some(1920.0)),
+            manifest
+        );
+        assert_eq!(
+            ResourcesView::preset_width(None, manifest, Some(0.0)),
+            manifest
+        );
+    }
+
+    #[test]
+    fn legend_footer_height_never_shrinks_below_one_row() {
+        assert_eq!(
+            ResourcesView::cpu_legend_footer_height(0, 1720.0),
+            ResourcesView::LEGEND_ROW_H
+        );
+        assert_eq!(
+            ResourcesView::cpu_legend_footer_height(0, 840.0),
+            ResourcesView::LEGEND_ROW_H
+        );
     }
 }
