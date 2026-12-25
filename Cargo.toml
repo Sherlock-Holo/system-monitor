@@ -5,7 +5,12 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/nsh-csd", "crates/nsh-manifest", "crates/nsh-manifest-macros"]
+members = [
+    "crates/nsh-csd",
+    "crates/nsh-manifest",
+    "crates/nsh-manifest-macros",
+    "crates/rune-app",
+]
 
 [dependencies]
 env_logger = "0.11.12"
