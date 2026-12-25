@@ -5,5 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
-nsh-base = { version = "0.9.0", default-features = false }
-nsh-core = "0.9.0"
+nsh-base = { version = "0.11.0", default-features = false }
+nsh-core = "0.11.0"

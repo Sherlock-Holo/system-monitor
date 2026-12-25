@@ -10,9 +10,9 @@ proc-macro = true
 # 编译期就用 nsh-core / nsh-base 的权威解析器校验清单，
 # 让 nsh.json 的每个错误都在 `cargo build` 时暴露，而不是应用跑起来才发现。
 [dependencies]
-nsh-base = { version = "0.9.0", default-features = false }
-nsh-core = "0.9.0"
+nsh-base = { version = "0.11.0", default-features = false }
+nsh-core = "0.11.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 serde_json = "1.0.157"
-syn = "2.0.119"
+syn = "3.0.10"
