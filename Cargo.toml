@@ -3,6 +3,7 @@ name = "system-monitor"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license-file = "LICENSE"
 
 [workspace]
 members = ["crates/nsh-csd", "crates/nsh-manifest", "crates/nsh-manifest-macros"]
