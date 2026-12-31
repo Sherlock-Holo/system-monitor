@@ -1,11 +1,14 @@
 //! 弹窗体系（首选项三标签页、确认框、进程属性 4 分组、内存映射、打开的文件、亲和性、
 //! 优先级、搜索打开的文件、键盘快捷键、关于系统监视器）与主菜单/右键菜单。
 
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{
+    Anim, Color, Curve, Easing, El, Icon, ScrollSpec, TextStyle, Transition, Tx, col, el, icon,
+    row, text,
+};
 use rune_kit::headless::Dialog as HeadlessDialog;
 use rune_kit::{
     Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
-    NumberField, SegmentedControl, Slider, Switch, TextInput,
+    NumberField, NumberFieldState, Placement, Slider, Switch, TextInput,
 };
 
 use crate::icons;
@@ -93,9 +96,10 @@ fn pref_row(k: &Kit, title: &str, subtitle: Option<&str>, control: El) -> El {
     }
     row()
         .w_full()
-        .min_h(38.0)
-        .py(6.0)
-        .gap(12.0)
+        .min_h(44.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(16.0)
         .center_y()
         .justify_between()
         .child(left)
@@ -103,18 +107,18 @@ fn pref_row(k: &Kit, title: &str, subtitle: Option<&str>, control: El) -> El {
 }
 
 fn pref_group(k: &Kit, title: &str, rows: Vec<El>) -> El {
+    // 首选项分组卡片采用 `card`（白底），与 NSH `Controls::card_surface()` 一致；
+    // 弹窗背景/标题栏使用 `surface` 形成层级对比，开关轨道与滑块边界更清晰。
     let mut card = col()
         .w_full()
         .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak)
-        .px(12.0)
-        .py(6.0);
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base);
     let count = rows.len();
     for (idx, r) in rows.into_iter().enumerate() {
         card = card.child(r);
         if idx + 1 < count {
-            card = card.child(solid_rule(k.c.border_weak));
+            card = card.child(solid_rule(k.c.border_base));
         }
     }
     col()
@@ -123,13 +127,43 @@ fn pref_group(k: &Kit, title: &str, rows: Vec<El>) -> El {
         .child(
             text(title.to_owned())
                 .font(TextStyle::new(12.0, 600.0))
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .px(4.0),
+        )
+        .child(card)
+}
+
+fn padded_group(k: &Kit, title: &str, rows: Vec<El>) -> El {
+    // 非 `pref_row` 内容（如 `prop_section` 键值对、`cols_grid` 勾选列表）自带内边距，
+    // 与 `pref_row` 的 `px(14.0) py(10.0)` 对齐，避免文字与复选框贴死 1pt 卡片边框。
+    let mut card = col()
+        .w_full()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .px(14.0)
+        .py(8.0);
+    let count = rows.len();
+    for (idx, r) in rows.into_iter().enumerate() {
+        card = card.child(r);
+        if idx + 1 < count {
+            card = card.child(solid_rule(k.c.border_base));
+        }
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(title.to_owned())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(k.c.text_muted)
+                .px(4.0),
         )
         .child(card)
 }
 
 fn prop_section(k: &Kit, title: &str, rows: Vec<El>) -> El {
-    pref_group(k, title, rows)
+    padded_group(k, title, rows)
 }
 
 fn process_properties_body(s: &State, id: ProcessIdentity, k: &Kit) -> El {
@@ -335,12 +369,13 @@ fn dialog_panel(
     let header = row()
         .key("dialog-header")
         .w_full()
-        .min_h(44.0)
+        .min_h(48.0)
         .px(16.0)
-        .py(8.0)
+        .py(12.0)
         .gap(12.0)
         .center_y()
         .justify_between()
+        .fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(header_left)
         .child(
@@ -358,9 +393,10 @@ fn dialog_panel(
         .key("dialog-panel")
         .w(width)
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
+        .fill(k.c.page)
         .border(1.0, k.c.border_base)
         .shadow(10.0, 28.0, p.shadow_color)
+        .clip_rounded(k.radius.md)
         .child(header)
         .child(body.key("dialog-body"));
     if let Some(foot) = footer {
@@ -380,40 +416,149 @@ fn dialog_panel(
     panel
 }
 
+struct StepperSpec {
+    label: &'static str,
+    range: (f64, f64),
+    step: f64,
+    decimals: u8,
+}
+
+fn stepper_button(
+    k: &Kit,
+    key: String,
+    btn_label: String,
+    ic: &'static Icon,
+    disabled: bool,
+    delta: f64,
+    handler: impl Fn(&mut State, f64, &mut Tx) + 'static,
+) -> El {
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label(btn_label)
+        .size(28.0, 28.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_base)
+        .center()
+        .child(icon(ic, 13.0).color(k.c.text_base).a11y_hidden());
+    if disabled {
+        b = b.disabled(true).opacity(0.45);
+    } else {
+        b = b
+            .hover_fill(k.c.hover)
+            .press_scale(0.95)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                handler(s, delta, tx);
+            });
+    }
+    b
+}
+
+/// 对齐 NSH `Controls::step_number_input` 的 `[−] [数值输入框] [+]` 分离式步进控件。
+fn split_stepper(
+    k: &Kit,
+    state: &NumberFieldState,
+    spec: StepperSpec,
+    on_step: impl Fn(&mut State, f64, &mut Tx) + Clone + 'static,
+    on_set: impl Fn(&mut State, f64, &mut Tx) + Clone + 'static,
+) -> El {
+    let StepperSpec {
+        label,
+        range: (min, max),
+        step,
+        decimals,
+    } = spec;
+    let cur = state.value();
+    let at_min = cur.is_some_and(|v| v <= min + 1e-6);
+    let at_max = cur.is_some_and(|v| v >= max - 1e-6);
+
+    let dec_btn = stepper_button(
+        k,
+        format!("{label}-dec"),
+        format!("减少{label}"),
+        &icons::MINUS,
+        at_min,
+        -step,
+        on_step.clone(),
+    );
+    let inc_btn = stepper_button(
+        k,
+        format!("{label}-inc"),
+        format!("增加{label}"),
+        &icons::PLUS,
+        at_max,
+        step,
+        on_step,
+    );
+
+    let input = NumberField::new(state)
+        .label(label)
+        .range(min..=max)
+        .step(step)
+        .decimals(decimals)
+        .stepper(false)
+        .width(Some(64.0))
+        .on_change_tx(move |s: &mut State, v, tx: &mut Tx| {
+            if let Some(val) = v {
+                on_set(s, val.clamp(min, max), tx);
+            }
+        })
+        .build(k);
+
+    row()
+        .gap(4.0)
+        .center_y()
+        .child(dec_btn)
+        .child(input)
+        .child(inc_btn)
+}
+
 fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
     let prefs = &s.prefs;
     match tab {
         PrefsTab::Resources => {
             let p = ThemePalette::for_mode(k.dark);
-            let seg_kit = p.segmented_kit(k);
-            let theme_seg =
-                SegmentedControl::new(&["跟随系统", "浅色", "深色"], Some(prefs.theme as usize))
-                    .key("pref-theme")
-                    .fit()
-                    .icons(&[Some(&icons::MONITOR), Some(&icons::SUN), Some(&icons::MOON)])
-                    .on_pick(|s: &mut State, i, tx: &mut Tx| {
-                        s.prefs.theme = ThemeMode::from_usize(i);
-                        tx.request_poll();
-                    })
-                    .build(&seg_kit);
+            let theme_seg = nav_segmented_control(
+                "pref-theme",
+                &["跟随系统", "浅色", "深色"],
+                &[&icons::MONITOR, &icons::SUN, &icons::MOON],
+                prefs.theme as usize,
+                k,
+                p,
+                |s: &mut State, i, tx: &mut Tx| {
+                    s.prefs.theme = ThemeMode::from_usize(i);
+                    tx.request_poll();
+                },
+            );
 
-            let res_nf = NumberField::new(&s.res_interval_nf)
-                .label("资源页更新间隔秒数")
-                .range(0.25..=10.0)
-                .step(0.25)
-                .decimals(2)
-                .stepper(true)
-                .width(Some(120.0))
-                .on_change_tx(|s: &mut State, v, tx: &mut Tx| {
-                    if let Some(val) = v {
-                        s.prefs.res_interval = val.clamp(0.25, 10.0);
-                        tx.request_poll();
-                    }
-                })
-                .build(k);
+            let res_nf = split_stepper(
+                k,
+                &s.res_interval_nf,
+                StepperSpec {
+                    label: "资源页更新间隔秒数",
+                    range: (0.25, 10.0),
+                    step: 0.25,
+                    decimals: 2,
+                },
+                |s: &mut State, delta, tx: &mut Tx| {
+                    let next = (s.prefs.res_interval + delta).clamp(0.25, 10.0);
+                    let rounded = (next * 100.0).round() / 100.0;
+                    s.prefs.res_interval = rounded;
+                    s.res_interval_nf.set_value(Some(rounded));
+                    tx.request_poll();
+                },
+                |s: &mut State, val, tx: &mut Tx| {
+                    let rounded = (val * 100.0).round() / 100.0;
+                    s.prefs.res_interval = rounded;
+                    tx.request_poll();
+                },
+            );
 
             let pts_slider = row()
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
                 .child(
                     Slider::new("pref-points", prefs.chart_points as f32)
@@ -434,16 +579,17 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    text(format!("{}", prefs.chart_points))
-                        .w(30.0)
-                        .font(TextStyle::new(12.5, 500.0).features("'tnum' 1"))
-                        .color(k.c.text_base),
+                    row().w(30.0).justify_end().child(
+                        text(format!("{}", prefs.chart_points))
+                            .font(TextStyle::new(12.5, 400.0).features("'tnum' 1"))
+                            .color(k.c.text_base),
+                    ),
                 );
 
             col()
                 .w_full()
                 .padding(16.0)
-                .gap(12.0)
+                .gap(14.0)
                 .child(pref_group(
                     k,
                     "常规",
@@ -534,20 +680,28 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
         }
 
         PrefsTab::Processes => {
-            let proc_nf = NumberField::new(&s.proc_interval_nf)
-                .label("进程页更新间隔秒数")
-                .range(0.5..=30.0)
-                .step(0.5)
-                .decimals(1)
-                .stepper(true)
-                .width(Some(120.0))
-                .on_change_tx(|s: &mut State, v, tx: &mut Tx| {
-                    if let Some(val) = v {
-                        s.prefs.proc_interval = val.clamp(0.5, 30.0);
-                        tx.request_poll();
-                    }
-                })
-                .build(k);
+            let proc_nf = split_stepper(
+                k,
+                &s.proc_interval_nf,
+                StepperSpec {
+                    label: "进程页更新间隔秒数",
+                    range: (0.5, 30.0),
+                    step: 0.5,
+                    decimals: 1,
+                },
+                |s: &mut State, delta, tx: &mut Tx| {
+                    let next = (s.prefs.proc_interval + delta).clamp(0.5, 30.0);
+                    let rounded = (next * 10.0).round() / 10.0;
+                    s.prefs.proc_interval = rounded;
+                    s.proc_interval_nf.set_value(Some(rounded));
+                    tx.request_poll();
+                },
+                |s: &mut State, val, tx: &mut Tx| {
+                    let rounded = (val * 10.0).round() / 10.0;
+                    s.prefs.proc_interval = rounded;
+                    tx.request_poll();
+                },
+            );
 
             let col_toggle = |_key: &str, label: &str, checked: bool, f: fn(&mut Prefs)| -> El {
                 Checkbox::new(checked)
@@ -647,7 +801,7 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
             col()
                 .w_full()
                 .padding(16.0)
-                .gap(12.0)
+                .gap(14.0)
                 .child(pref_group(
                     k,
                     "行为",
@@ -703,7 +857,7 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
                         ),
                     ],
                 ))
-                .child(pref_group(k, "信息字段", vec![cols_grid]))
+                .child(padded_group(k, "信息字段", vec![cols_grid]))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -711,20 +865,28 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
         }
 
         PrefsTab::FileSystems => {
-            let fs_nf = NumberField::new(&s.fs_interval_nf)
-                .label("文件系统页更新间隔秒数")
-                .range(1.0..=60.0)
-                .step(1.0)
-                .decimals(0)
-                .stepper(true)
-                .width(Some(120.0))
-                .on_change_tx(|s: &mut State, v, tx: &mut Tx| {
-                    if let Some(val) = v {
-                        s.prefs.fs_interval = val.clamp(1.0, 60.0);
-                        tx.request_poll();
-                    }
-                })
-                .build(k);
+            let fs_nf = split_stepper(
+                k,
+                &s.fs_interval_nf,
+                StepperSpec {
+                    label: "文件系统页更新间隔秒数",
+                    range: (1.0, 60.0),
+                    step: 1.0,
+                    decimals: 0,
+                },
+                |s: &mut State, delta, tx: &mut Tx| {
+                    let next = (s.prefs.fs_interval + delta).clamp(1.0, 60.0);
+                    let rounded = next.round();
+                    s.prefs.fs_interval = rounded;
+                    s.fs_interval_nf.set_value(Some(rounded));
+                    tx.request_poll();
+                },
+                |s: &mut State, val, tx: &mut Tx| {
+                    let rounded = val.round();
+                    s.prefs.fs_interval = rounded;
+                    tx.request_poll();
+                },
+            );
 
             let col_toggle = |_key: &str, label: &str, checked: bool, f: fn(&mut Prefs)| -> El {
                 Checkbox::new(checked)
@@ -782,7 +944,7 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
             col()
                 .w_full()
                 .padding(16.0)
-                .gap(12.0)
+                .gap(14.0)
                 .child(pref_group(
                     k,
                     "文件系统选项",
@@ -803,7 +965,7 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
                         ),
                     ],
                 ))
-                .child(pref_group(k, "信息字段", vec![cols_grid]))
+                .child(padded_group(k, "信息字段", vec![cols_grid]))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
@@ -1121,7 +1283,7 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
             DialogKind::Preferences(tab) => {
                 let tabs = nav_segmented_control(
                     "prefs-tabs",
-                    &["资源(R)", "进程(P)", "文件系统(F)"],
+                    &["资源", "进程", "文件系统"],
                     &[&icons::ACTIVITY, &icons::CPU, &icons::HARD_DRIVE],
                     tab as usize,
                     k,
@@ -1133,7 +1295,7 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
                 (
                     "首选项".to_owned(),
                     Some(tabs),
-                    600.0,
+                    560.0,
                     preferences_body(s, tab, k),
                     None,
                 )
@@ -1355,19 +1517,24 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
             }
 
             DialogKind::Priority(id) => {
-                let nf = NumberField::new(&s.nice_nf)
-                    .label("nice 值")
-                    .range(-20.0..=19.0)
-                    .step(1.0)
-                    .integer()
-                    .stepper(true)
-                    .width(Some(120.0))
-                    .on_change(|s: &mut State, v| {
-                        if let Some(val) = v {
-                            s.custom_nice = val.round().clamp(-20.0, 19.0) as f32;
-                        }
-                    })
-                    .build(k);
+                let nf = split_stepper(
+                    k,
+                    &s.nice_nf,
+                    StepperSpec {
+                        label: "nice 值",
+                        range: (-20.0, 19.0),
+                        step: 1.0,
+                        decimals: 0,
+                    },
+                    |s: &mut State, delta, _tx: &mut Tx| {
+                        let next = (s.custom_nice as f64 + delta).round().clamp(-20.0, 19.0);
+                        s.custom_nice = next as f32;
+                        s.nice_nf.set_value(Some(next));
+                    },
+                    |s: &mut State, val, _tx: &mut Tx| {
+                        s.custom_nice = val.round().clamp(-20.0, 19.0) as f32;
+                    },
+                );
                 let body = col()
                     .w_full()
                     .padding(16.0)
@@ -1458,6 +1625,91 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
 
 // ---- 菜单 ----
 
+/// 为弹出菜单本体 `{menu_key}-menu` 补齐入场/退场淡入淡出过渡动画。
+///
+/// - `rune-kit` 的 `popover::anchored` 默认给菜单挂了 `Transition::identity()`、`instant_changes()`
+///   与 `MotionIntent::CUT`（瞬时弹出、仅退场淡出）；这里按确切 key `{menu_key}-menu` 定位目标表面，
+///   避免子菜单展开时因依赖 `idx + 1 == len` 误挂动画。
+/// - 外层 `{menu_key}-anim` 位于 `kit-root`（`Row`）内，而内层菜单为 `position: absolute` 锚定浮层，
+///   不参与父容器尺寸撑开；且 `anchored_inh_at`（`anchor.rs:711-733`）会重写继承的 `dx`/`dy`，
+///   `scale_anchor` 又按外层自身 `(window_w, 0)` rect 计算缩放中心。因此在不改动 `#[doc(hidden)]`
+///   私有位的前提下，外层仅挂载位置无关的 `Transition::opacity()`（入场 `180ms EASE_OUT`、
+///   退场 `120ms EASE_IN`），保证锚定几何零偏移。
+/// - 系统开启 Reduce Motion 时显式覆盖为 `Transition::none()` + `Anim::INSTANT` + `instant_changes()`，
+///   确保开/关均无额外过渡帧且首帧即完全不透明。
+fn push_animated_menu_layer(
+    menu_key: &str,
+    menu_layer: Vec<El>,
+    out_layer: &mut Vec<El>,
+    reduced_motion: bool,
+) {
+    let target_key = format!("{menu_key}-menu");
+    let (transition, enter_anim, exit_anim) = if reduced_motion {
+        (Transition::none(), Anim::INSTANT, Anim::INSTANT)
+    } else {
+        (
+            Transition::asymmetric(Transition::opacity(), Transition::opacity()),
+            Anim::new(Curve::Tween {
+                duration: 0.18,
+                easing: Easing::EASE_OUT,
+            }),
+            Anim::new(Curve::Tween {
+                duration: 0.12,
+                easing: Easing::EASE_IN,
+            }),
+        )
+    };
+    for item in menu_layer {
+        if item.key_ref() == Some(target_key.as_str()) {
+            let inner = item
+                .transition(Transition::none())
+                .transition_motion(Anim::INSTANT, Anim::INSTANT);
+            let mut anim_box = el()
+                .key(format!("{menu_key}-anim"))
+                .animated_changes()
+                .transition(transition)
+                .transition_motion(enter_anim, exit_anim)
+                .child(inner);
+            if reduced_motion {
+                anim_box = anim_box.instant_changes();
+            }
+            out_layer.push(anim_box);
+        } else {
+            out_layer.push(item);
+        }
+    }
+}
+
+/// 构造单选菜单项：选中态与未选中态统一使用 `500.0` 字重与 `.truncate()`，
+/// 选中态文字着 `primary` 主色，对齐 NSH `Controls::menu_radio_item`。
+///
+/// `rune-kit` 的 `MenuItem` 目前仅对 `danger` 覆写文字色，无 `checked_text_color` API；
+/// 两种状态统一走 `MenuItem::new("").a11y_label(label).lead(text(...))`，保留
+/// `menuitemradio` 角色、无障碍名称与键盘 typeahead，同时避免切换选中态时发生
+/// `400.0 ↔ 500.0` 字重跳变与空 `label` 导致的 `8pt` 行宽差。
+fn radio_menu_item(
+    mk: &Kit,
+    p: &ThemePalette,
+    label: &str,
+    checked: bool,
+    on_select: impl Fn(&mut State) + 'static,
+) -> MenuItem {
+    let color = if checked { p.primary } else { mk.c.text_base };
+    let styled = text(label.to_owned())
+        .key("radio-label")
+        .font(TextStyle {
+            weight: 500.0,
+            ..mk.ty.ui_compact
+        })
+        .color(color)
+        .truncate();
+    MenuItem::new("")
+        .a11y_label(label)
+        .lead(styled)
+        .radio(checked)
+        .on_select(on_select)
+}
+
 pub fn process_menu(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if !s.proc_menu.is_open() {
         return;
@@ -1465,6 +1717,8 @@ pub fn process_menu(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(id) = s.proc_menu_target else {
         return;
     };
+    let p = ThemePalette::for_mode(k.dark);
+    let mk = p.menu_kit(k);
     let (x, y) = s.proc_menu_at;
     let cur_nice = s.proc_by_identity(id).map(|e| e.nice).unwrap_or(0);
     let cur_level = PriorityLevel::from_nice(cur_nice);
@@ -1472,25 +1726,27 @@ pub fn process_menu(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut prio_entries: Vec<rune_kit::MenuEntry> = Vec::new();
     for level in PriorityLevel::ALL {
         let nice = level.nice();
-        prio_entries.push(rune_kit::MenuEntry::item(
-            MenuItem::new(level.label())
-                .radio(cur_level == level)
-                .on_select(move |s: &mut State| {
-                    if let Some(id) = s.proc_menu_target {
-                        match id.set_priority(nice) {
-                            Ok(()) => {
-                                s.show_toast(
-                                    format!("已设置优先级：{}", level.label()),
-                                    ToastTone::Info,
-                                );
-                                s.last_proc = f64::NEG_INFINITY;
-                                s.trigger_processes_sample(true);
-                            }
-                            Err(err) => s.show_toast(err, ToastTone::Error),
+        prio_entries.push(rune_kit::MenuEntry::item(radio_menu_item(
+            &mk,
+            p,
+            level.label(),
+            cur_level == level,
+            move |s: &mut State| {
+                if let Some(id) = s.proc_menu_target {
+                    match id.set_priority(nice) {
+                        Ok(()) => {
+                            s.show_toast(
+                                format!("已设置优先级：{}", level.label()),
+                                ToastTone::Info,
+                            );
+                            s.last_proc = f64::NEG_INFINITY;
+                            s.trigger_processes_sample(true);
                         }
+                        Err(err) => s.show_toast(err, ToastTone::Error),
                     }
-                }),
-        ));
+                }
+            },
+        )));
     }
     prio_entries.push(rune_kit::MenuEntry::Separator);
     prio_entries.push(rune_kit::MenuEntry::item(
@@ -1501,6 +1757,7 @@ pub fn process_menu(s: &State, k: &Kit, layer: &mut Vec<El>) {
         }),
     ));
 
+    let mut menu_layer: Vec<El> = Vec::new();
     let menu = Menu::new("proc-menu")
         .label("进程操作")
         .open_state(&s.proc_menu, |s: &mut State| &mut s.proc_menu)
@@ -1593,13 +1850,22 @@ pub fn process_menu(s: &State, k: &Kit, layer: &mut Vec<El>) {
                     }
                 }),
         );
-    menu.build_overlay(k, layer);
+    menu.build_overlay(&mk, &mut menu_layer);
+    push_animated_menu_layer(
+        "proc-menu",
+        menu_layer,
+        layer,
+        s.system_reduced_motion.get(),
+    );
 }
 
 pub fn main_menu_trigger(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     // 注意：`Menu::open_state` 会自动在 trigger 上链式绑定 `MenuState::toggle()`，
     // 这里不得再给 trigger 额外挂 `.on_press(|s| s.main_menu.toggle())`，否则单次点击会连续
     // toggle 两次（Closed → Open → Closed）表现为点击无反应。
+    let reduced_motion = s.system_reduced_motion.get();
+    let p = ThemePalette::for_mode(k.dark);
+    let mk = p.menu_kit(k);
     let trigger = IconButton::new(&icons::MORE_VERTICAL)
         .variant(IconButtonVariant::GhostMuted)
         .side(32.0)
@@ -1607,8 +1873,12 @@ pub fn main_menu_trigger(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .help("主菜单")
         .expanded(s.main_menu.is_open())
         .build(k);
-    Menu::new("main-menu")
+    let mut menu_layer: Vec<El> = Vec::new();
+    let out = Menu::new("main-menu")
         .label("主菜单")
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .min_width(210.0)
         .trigger(trigger)
         .open_state(&s.main_menu, |s: &mut State| &mut s.main_menu)
         .item(
@@ -1620,30 +1890,36 @@ pub fn main_menu_trigger(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .separator()
-        .item(
-            MenuItem::new("活动的进程(T)")
-                .radio(s.proc_filter == ProcessFilter::Active)
-                .on_select(|s: &mut State| {
-                    s.proc_filter = ProcessFilter::Active;
-                    s.procs = visible_procs(s);
-                }),
-        )
-        .item(
-            MenuItem::new("全部进程(C)")
-                .radio(s.proc_filter == ProcessFilter::All)
-                .on_select(|s: &mut State| {
-                    s.proc_filter = ProcessFilter::All;
-                    s.procs = visible_procs(s);
-                }),
-        )
-        .item(
-            MenuItem::new("我的进程(M)")
-                .radio(s.proc_filter == ProcessFilter::Mine)
-                .on_select(|s: &mut State| {
-                    s.proc_filter = ProcessFilter::Mine;
-                    s.procs = visible_procs(s);
-                }),
-        )
+        .item(radio_menu_item(
+            &mk,
+            p,
+            "活动的进程(T)",
+            s.proc_filter == ProcessFilter::Active,
+            |s: &mut State| {
+                s.proc_filter = ProcessFilter::Active;
+                s.procs = visible_procs(s);
+            },
+        ))
+        .item(radio_menu_item(
+            &mk,
+            p,
+            "全部进程(C)",
+            s.proc_filter == ProcessFilter::All,
+            |s: &mut State| {
+                s.proc_filter = ProcessFilter::All;
+                s.procs = visible_procs(s);
+            },
+        ))
+        .item(radio_menu_item(
+            &mk,
+            p,
+            "我的进程(M)",
+            s.proc_filter == ProcessFilter::Mine,
+            |s: &mut State| {
+                s.proc_filter = ProcessFilter::Mine;
+                s.procs = visible_procs(s);
+            },
+        ))
         .separator()
         .item(
             MenuItem::new("显示依赖关系(D)")
@@ -1690,5 +1966,8 @@ pub fn main_menu_trigger(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     s.open_dialog(DialogKind::About);
                 }),
         )
-        .build(k, layer)
+        .build(&mk, &mut menu_layer);
+
+    push_animated_menu_layer("main-menu", menu_layer, layer, reduced_motion);
+    out
 }

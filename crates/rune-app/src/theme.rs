@@ -301,6 +301,31 @@ impl ThemePalette {
         k
     }
 
+    /// 克隆专供 `Menu` / 右键菜单使用的局部 `Kit`，对齐 NSH 弹出菜单间距、边框、图标/快捷键色与前导主色勾选。
+    pub fn menu_kit(&self, base: &Kit) -> Kit {
+        let mut mk = base.clone();
+        // `rune-kit` 菜单图标读取 `c.icon_base`、快捷键提示读取 `c.text_faint`；
+        // 统一对齐 `muted`（与 NSH 菜单的 `Palette::ink_muted` 一致）。
+        mk.c.icon_base = self.muted;
+        mk.c.text_faint = self.muted;
+        mk.metrics.menu = Some(rune_kit::MenuMetrics {
+            padding: 4.0,
+            separator_above: 4.0,
+            separator_below: 4.0,
+            border_width: 1.0,
+            border_color: Some(self.border),
+            check_placement: rune_kit::MenuCheckPlacement::Leading,
+            check_color: Some(self.primary),
+            ..rune_kit::MenuMetrics::kit(&mk)
+        });
+        mk.metrics.popup_row = Some(rune_kit::PopupRowMetrics {
+            height: 30.0,
+            radius: base.radius.sm,
+            selected_fill: None,
+        });
+        mk
+    }
+
     /// 克隆专供 `SegmentedControl` 使用的局部 `Kit`，避免修改全局 `k.ty.ui` 影响其他控件正文。
     pub fn segmented_kit(&self, base: &Kit) -> Kit {
         let mut k = base.clone();

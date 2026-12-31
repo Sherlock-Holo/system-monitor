@@ -878,12 +878,122 @@ mod tests {
             rt.state.main_menu.is_open(),
             "clicking ellipsis button must open main menu"
         );
-        assert!(
-            rt.elements()
+        let dark_pal = ThemePalette::for_mode(true);
+        let light_pal = ThemePalette::for_mode(false);
+        let assert_radio_label = |els: &[rune::ElementInfo], text: &str, color: Color| {
+            let lbl = els
                 .iter()
+                .find(|e| {
+                    e.key.as_deref() == Some("radio-label") && e.text.as_deref() == Some(text)
+                })
+                .unwrap_or_else(|| panic!("missing radio-label for {text}"));
+            assert_eq!(lbl.text_color, Some(color), "unexpected color for {text}");
+            let weight = lbl.text_style.as_ref().map(|s| s.weight);
+            assert_eq!(weight, Some(500.0), "unexpected font weight for {text}");
+        };
+
+        // 验证深色模式下选中单选项「我的进程(M)」保留 menuitemradio 语义并着主色，未选中项保持正文色且同为 500 字重。
+        let els = rt.elements();
+        assert!(
+            els.iter()
                 .any(|e| e.key.as_deref() == Some("main-menu-menu")),
             "main-menu surface must mount after click"
         );
+        let mine_item = els
+            .iter()
+            .find(|e| e.label.as_deref() == Some("我的进程(M)"))
+            .expect("radio menu item 我的进程(M)");
+        assert_eq!(mine_item.role, "menuitemradio");
+        assert_radio_label(&els, "我的进程(M)", dark_pal.primary);
+        assert_radio_label(&els, "活动的进程(T)", dark_pal.text);
+        assert_radio_label(&els, "全部进程(C)", dark_pal.text);
+
+        // 点击切换至「全部进程(C)」，重新打开主菜单后验证主色迁移。
+        let all_item = els
+            .iter()
+            .find(|e| e.label.as_deref() == Some("全部进程(C)"))
+            .expect("radio menu item 全部进程(C)");
+        let ax = all_item.target[0] + all_item.target[2] * 0.5;
+        let ay = all_item.target[1] + all_item.target[3] * 0.5;
+        rt.pointer_down(ax, ay);
+        rt.pointer_up(ax, ay);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.proc_filter, ProcessFilter::All);
+
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let els_after = rt.elements();
+        assert_radio_label(&els_after, "全部进程(C)", dark_pal.primary);
+        assert_radio_label(&els_after, "我的进程(M)", dark_pal.text);
+
+        // 切至浅色模式复核主色与字重。
+        rt.update(|s, _| s.prefs.theme = ThemeMode::Light);
+        rt.frame(0.0);
+        let els_light = rt.elements();
+        assert_radio_label(&els_light, "全部进程(C)", light_pal.primary);
+        assert_radio_label(&els_light, "我的进程(M)", light_pal.text);
+
+        for (mode, pal, dark) in [("light", light_pal, false), ("dark", dark_pal, true)] {
+            let mk = pal.menu_kit(&pal.build_kit(dark, false));
+            assert_eq!(mk.c.icon_base, pal.muted, "{mode}: menu icon_base");
+            assert_eq!(mk.c.text_faint, pal.muted, "{mode}: menu text_faint");
+            assert!(
+                pal.primary.contrast(pal.popover) >= 3.0,
+                "{mode}: primary radio label contrast on menu surface must be readable (got {:.2})",
+                pal.primary.contrast(pal.popover)
+            );
+            assert!(
+                pal.primary.contrast(pal.accent_bg) >= 3.0,
+                "{mode}: primary radio label contrast on hovered menu row must be readable (got {:.2})",
+                pal.primary.contrast(pal.accent_bg)
+            );
+        }
+
+        // 验证右键菜单「改变优先级」子菜单单选项选中态也着主色与 500 字重。
+        rt.update(|s, _| {
+            s.main_menu.close();
+            s.tab = Tab::Processes;
+            s.apply_processes_snapshot(vec![make_proc(1, 0, "init", 1.0)], false);
+            let id = s.all_procs[0].identity();
+            s.proc_menu_target = Some(id);
+            s.proc_menu_at = (240.0, 200.0);
+            s.proc_menu.open();
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let prio_item = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("改变优先级"))
+            .expect("change priority submenu item");
+        let sx = prio_item.target[0] + prio_item.target[2] * 0.5;
+        let sy = prio_item.target[1] + prio_item.target[3] * 0.5;
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let sub_els = rt.elements();
+        assert_radio_label(&sub_els, "普通", light_pal.primary);
+        assert_radio_label(&sub_els, "高", light_pal.text);
+        rt.update(|s, _| {
+            s.proc_menu.close();
+            s.tab = Tab::Resources;
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
 
         // 再次点击主菜单内的「首选项(P)」应关闭菜单并弹出首选项。
         let prefs_item = rt
@@ -903,6 +1013,224 @@ mod tests {
             rt.state.dialog,
             Some(DialogKind::Preferences(PrefsTab::Resources))
         ));
+    }
+
+    #[test]
+    fn main_menu_animates_on_open_and_respects_reduced_motion() {
+        let app = build_app_with_handle();
+        let mut rt: Runtime<State> = app.headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
+        // 切到无曲线滚动动画的文件系统页，确保动画帧仅由菜单本身触发。
+        rt.update(|s, _| s.tab = Tab::FileSystems);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            !rt.frame(1.0 / 60.0),
+            "idle filesystem tab must not schedule animation frames before opening menu"
+        );
+
+        // 正常模式：通过指针真实触发打开（确保非 Commit::Unprompted）并验证入场与退场动画帧，
+        // 同时断言动画首帧的菜单实际呈现矩形紧贴锚点、未围绕 `(window_w, 0)` 错位漂移。
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("main-menu-trigger"))
+            .expect("main-menu-trigger");
+        let cx = trigger.target[0] + trigger.target[2] * 0.5;
+        let cy = trigger.target[1] + trigger.target[3] * 0.5;
+        let trigger_bottom = trigger.target[1] + trigger.target[3];
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        let open_anim = rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.main_menu.is_open(),
+            "main menu must open in normal mode"
+        );
+        assert!(
+            open_anim,
+            "opening main menu must schedule entrance animation frames"
+        );
+        let open_els = rt.elements();
+        let menu_first_el = open_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("main-menu-menu"))
+            .expect("main-menu-menu on first animation frame");
+        let menu_first = menu_first_el.rect;
+        let menu_first_opacity = menu_first_el.opacity;
+        rt.settle_all();
+        rt.frame(0.0);
+        let settled_els = rt.elements();
+        let menu_settled = settled_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("main-menu-menu"))
+            .expect("main-menu-menu after settle")
+            .rect;
+        assert!(
+            menu_first_opacity > 0.0 && menu_first_opacity < 1.0,
+            "main menu entrance frame must fade in, got opacity={menu_first_opacity}"
+        );
+        assert!(
+            (menu_first[0] - menu_settled[0]).abs() <= 0.5
+                && (menu_first[1] - menu_settled[1]).abs() <= 0.5
+                && (menu_first[2] - menu_settled[2]).abs() <= 0.5
+                && (menu_first[3] - menu_settled[3]).abs() <= 0.5,
+            "main menu entrance animation must keep anchored rect stable without off-menu pivot drift: first={menu_first:?}, settled={menu_settled:?}"
+        );
+        assert!(
+            menu_first[1] >= trigger_bottom,
+            "main menu must remain anchored below trigger: trigger_bottom={trigger_bottom}, first={menu_first:?}"
+        );
+
+        // 用 Escape 关闭触发真实的事件提交，验证退场动画。
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        let close_anim = rt.frame(1.0 / 60.0);
+        assert!(!rt.state.main_menu.is_open());
+        assert!(
+            close_anim,
+            "closing main menu must schedule exit animation frames"
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+
+        // 进程右键菜单在窗口中部 (240, 360) 打开：用 `tx.animated()` 真实触发入场动画，
+        // 并断言入场首帧淡入且矩形严格锚定 (240, 360)、未向 (window_w, 0) 拉偏。
+        rt.update(|s, tx| {
+            s.tab = Tab::Processes;
+            s.apply_processes_snapshot(vec![make_proc(1, 0, "init", 1.0)], false);
+            let id = s.all_procs[0].identity();
+            s.proc_menu_target = Some(id);
+            s.proc_menu_at = (240.0, 360.0);
+            s.proc_menu.open();
+            tx.animated();
+        });
+        let proc_open_anim = rt.frame(1.0 / 60.0);
+        assert!(
+            proc_open_anim,
+            "opening proc-menu must schedule entrance animation frames"
+        );
+        let proc_first_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("proc-menu-menu"))
+            .expect("proc-menu-menu on first frame");
+        let proc_first = proc_first_el.rect;
+        let proc_first_opacity = proc_first_el.opacity;
+        rt.settle_all();
+        rt.frame(0.0);
+        let proc_settled = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("proc-menu-menu"))
+            .expect("proc-menu-menu after settle")
+            .rect;
+        assert!(
+            proc_first_opacity > 0.0 && proc_first_opacity < 1.0,
+            "proc-menu entrance frame must fade in, got opacity={proc_first_opacity}"
+        );
+        assert!(
+            (proc_first[0] - 240.0).abs() <= 1.0 && (proc_settled[0] - 240.0).abs() <= 1.0,
+            "proc-menu x must stay anchored at 240pt: first={proc_first:?}, settled={proc_settled:?}"
+        );
+        assert!(
+            (proc_first[1] - 360.0).abs() <= 1.0 && (proc_settled[1] - 360.0).abs() <= 1.0,
+            "proc-menu y must stay anchored at 360pt: first={proc_first:?}, settled={proc_settled:?}"
+        );
+        assert!(
+            (proc_first[2] - proc_settled[2]).abs() <= 0.5
+                && (proc_first[3] - proc_settled[3]).abs() <= 0.5,
+            "proc-menu size must stay stable during entrance: first={proc_first:?}, settled={proc_settled:?}"
+        );
+        rt.update(|s, _| s.proc_menu.close());
+        rt.settle_all();
+        rt.frame(0.0);
+
+        // 减少动效模式：独立运行时下验证开/关均无过渡动画帧，且首帧即完全不透明。
+        let mut rt_rm: Runtime<State> =
+            build_app_with_handle().headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
+        rt_rm.set_system_reduced_motion(true);
+        rt_rm.update(|s, _| s.tab = Tab::FileSystems);
+        rt_rm.frame(0.0);
+        rt_rm.settle_all();
+        rt_rm.frame(0.0);
+        assert!(rt_rm.state.system_reduced_motion.get());
+        rt_rm.update(|s, _| s.main_menu.open());
+        let rm_open_anim = rt_rm.frame(1.0 / 60.0);
+        assert!(
+            rt_rm.state.main_menu.is_open(),
+            "menu must open under reduced_motion"
+        );
+        assert!(
+            !rm_open_anim,
+            "reduced motion must suppress main menu entrance animation frames"
+        );
+        let rm_menu = rt_rm
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("main-menu-menu"))
+            .expect("main-menu-menu under reduced motion");
+        assert!(
+            (rm_menu.opacity - 1.0).abs() < 0.01,
+            "reduced motion must show menu fully opaque on first frame, got {}",
+            rm_menu.opacity
+        );
+        rt_rm.update(|s, _| s.main_menu.close());
+        let rm_close_anim = rt_rm.frame(1.0 / 60.0);
+        assert!(!rt_rm.state.main_menu.is_open());
+        assert!(
+            !rm_close_anim,
+            "reduced motion must suppress main menu exit animation frames"
+        );
+
+        // 验证首选项弹窗宽度 560pt、无括号标签、分离步进器（含极值禁用）与 Priority 弹窗复用 split_stepper。
+        rt.update(|s, _| {
+            s.open_dialog(DialogKind::Preferences(PrefsTab::Resources));
+            s.prefs.res_interval = 0.25;
+            s.res_interval_nf.set_value(Some(0.25));
+        });
+        rt.frame(0.0);
+        let els = rt.elements();
+        let panel = els
+            .iter()
+            .find(|e| e.role == "dialog" && e.label.as_deref() == Some("首选项"))
+            .expect("preferences dialog");
+        assert!(
+            (panel.rect[2] - 560.0).abs() < 0.5,
+            "preferences dialog width must be 560pt, got {}",
+            panel.rect[2]
+        );
+        assert!(els.iter().any(|e| e.label.as_deref() == Some("资源")));
+        let dec = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("资源页更新间隔秒数-dec"))
+            .expect("dec button");
+        assert!(
+            dec.disabled,
+            "dec button must be disabled at min bound 0.25"
+        );
+        let inc = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("资源页更新间隔秒数-inc"))
+            .expect("inc button");
+        assert!(!inc.disabled, "inc button must remain enabled at min bound");
+
+        // 验证自定义优先级弹窗复用 split_stepper。
+        rt.update(|s, _| {
+            s.apply_processes_snapshot(vec![make_proc(1, 0, "init", 1.0)], false);
+            s.open_dialog(DialogKind::Priority(s.all_procs[0].identity()));
+        });
+        rt.frame(0.0);
+        let els = rt.elements();
+        assert!(
+            els.iter().any(|e| e.key.as_deref() == Some("nice 值-dec")),
+            "priority dialog must reuse split_stepper"
+        );
+        assert!(
+            els.iter().any(|e| e.key.as_deref() == Some("nice 值-inc")),
+            "priority dialog must reuse split_stepper"
+        );
     }
 
     #[test]
