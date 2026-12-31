@@ -1,11 +1,15 @@
 //! 资源、进程、文件系统三大主页面视图与可复用展示辅助组件。
 
 use std::borrow::Cow;
+use std::f32::consts::{FRAC_PI_2, TAU};
 
-use rune::{Color, El, LiveText, PointerPress, TextStyle, Tx, col, el, icon, row, text};
+use rune::{
+    Anim, Color, Curve, Easing, El, Icon, LiveText, Path, PointerPress, Shape, TextStyle, Tx, col,
+    el, icon, row, text,
+};
 use rune_kit::{
-    Button, ButtonVariant, Cell, IconButton, IconButtonVariant, Kit, ProgressCircle,
-    SegmentedControl, Table, TableColumn, TableRowNesting, TableStyle, TextInput,
+    Button, ButtonVariant, Cell, IconButton, IconButtonVariant, Kit, SegmentedControl, Table,
+    TableColumn, TableRowNesting, TableStyle, TextInput,
 };
 
 use crate::charts::{self, RollingChart};
@@ -24,6 +28,33 @@ pub fn solid_rule(color: Color) -> El {
     el().w_full().h(1.0).fill(color)
 }
 
+/// 构造对齐 NSH 胶囊视觉（凹槽 + 抬升滑块 + 选中图标主色/文字深色）的分段标签栏。
+pub fn nav_segmented_control(
+    key: &'static str,
+    labels: &[&str],
+    icons: &[&'static Icon],
+    selected: usize,
+    k: &Kit,
+    p: &ThemePalette,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + Clone + 'static,
+) -> El {
+    let seg_kit = p.segmented_kit(k);
+    let primary = p.primary;
+    let mut ctrl = SegmentedControl::new(labels, Some(selected))
+        .key(key)
+        .as_tabs()
+        .fit()
+        .on_pick(on_pick);
+    for (i, &ic) in icons.iter().enumerate() {
+        if i == selected {
+            ctrl = ctrl.icon_el(i, icon(ic, 14.0).color(primary));
+        } else {
+            ctrl = ctrl.icon_with(i, move |ink| icon(ic, 14.0).color(ink));
+        }
+    }
+    ctrl.build(&seg_kit)
+}
+
 /// 卡片外壳：采用 `theme.json` 统一圆角，不用 `clip_rounded` 避免裁剪遮罩继承触发子图表隔离层。
 pub fn card_frame(k: &Kit) -> El {
     col()
@@ -31,6 +62,86 @@ pub fn card_frame(k: &Kit) -> El {
         .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
+}
+
+/// 展开态卡片外壳：边框高亮为 `primary @ 0.35`，对齐 NSH 折叠卡片样式。
+fn card_frame_open(k: &Kit, p: &ThemePalette, open: bool) -> El {
+    let border_c = if open {
+        Color {
+            a: 0.35,
+            ..p.primary
+        }
+    } else {
+        k.c.border_base
+    };
+    col()
+        .w_full()
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, border_c)
+}
+
+/// 构造内存/交换空间环形仪表盘 `Shape`（厚实双扇环 + 对称缺口，对齐 NSH `mini_donut`）。
+pub fn donut_shape(pct: f64, size: f32, active: Color, track: Color) -> Shape {
+    const INNER_FRAC: f32 = 0.54;
+    const OUTER_FRAC: f32 = 0.96;
+    const PAD_ANGLE: f32 = 0.03;
+
+    let half = size * 0.5;
+    let cx = half;
+    let cy = half;
+    let r_in = half * INNER_FRAC;
+    let r_out = half * OUTER_FRAC;
+
+    let annulus_sector = |start: f32, end: f32| -> Path {
+        let sweep = (end - start).max(0.0);
+        let segs = ((sweep / TAU) * 64.0).ceil().clamp(6.0, 64.0) as usize;
+        let mut path = Path::new();
+        for step in 0..=segs {
+            let a = start + sweep * (step as f32 / segs as f32);
+            let (s, c) = a.sin_cos();
+            let pt = [cx + r_out * c, cy + r_out * s];
+            if step == 0 {
+                path = path.move_to(pt);
+            } else {
+                path = path.line_to(pt);
+            }
+        }
+        for step in (0..=segs).rev() {
+            let a = start + sweep * (step as f32 / segs as f32);
+            let (s, c) = a.sin_cos();
+            path = path.line_to([cx + r_in * c, cy + r_in * s]);
+        }
+        path.close()
+    };
+
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut shape = Shape::with_capacity(2);
+    if clamped >= 99.9 {
+        // 满圈时绘制闭合圆环（不含微缝）避免首尾缺口重叠。
+        let ring = annulus_sector(-FRAC_PI_2, -FRAC_PI_2 + TAU - 1e-4);
+        return shape.fill_path(&ring, active);
+    }
+
+    let used_frac = (clamped.max(0.5) / 100.0) as f32;
+    let used_sweep = used_frac * TAU;
+    let half_pad = (PAD_ANGLE * 0.5).min(used_sweep * 0.25);
+    let a0 = -FRAC_PI_2 + half_pad;
+    let a1 = (-FRAC_PI_2 + used_sweep - half_pad).max(a0 + 0.01);
+    let a2 = -FRAC_PI_2 + used_sweep + half_pad;
+    let a3 = -FRAC_PI_2 + TAU - half_pad;
+
+    let active_arc = annulus_sector(a0, a1);
+    shape = shape.fill_path(&active_arc, active);
+    if a3 > a2 + 0.005 {
+        let track_arc = annulus_sector(a2, a3);
+        shape = shape.fill_path(&track_arc, track);
+    }
+    shape
 }
 
 /// 用统一 `TableSortKey` 构造可排序列。
@@ -55,6 +166,7 @@ struct ChartCardSpec<'a> {
     pts: usize,
     interval: f64,
     footer: Option<El>,
+    reduced_motion: bool,
     reduced_transparency: bool,
 }
 
@@ -72,10 +184,12 @@ fn chart_card(k: &Kit, p: &ThemePalette, spec: ChartCardSpec<'_>) -> El {
         pts,
         interval,
         footer,
+        reduced_motion,
         reduced_transparency,
     } = spec;
 
     let title_owned = title.to_owned();
+    let chevron_key = format!("{key}-chevron");
     let inner_r = (k.radius.md - 1.0).max(0.0);
     let layer_02 = k.c.layer_02;
     let layer_01 = k.c.layer_01;
@@ -83,49 +197,59 @@ fn chart_card(k: &Kit, p: &ThemePalette, spec: ChartCardSpec<'_>) -> El {
     let hover_c = k.c.hover;
     let muted_c = k.c.text_muted;
     let text_c = k.c.text_base;
-    let header = rune::memo(format!("{key}-header"), (open, k.dark), move || {
-        let chevron = if open {
-            &icons::CHEVRON_DOWN
-        } else {
-            &icons::CHEVRON_RIGHT
-        };
-        let header_base = row()
-            .w_full()
-            .h(36.0)
-            .px(12.0)
-            .center_y()
-            .justify_between()
-            .gap(12.0);
-        let h = if open {
-            header_base
-                .corners([inner_r, inner_r, 0.0, 0.0])
-                .fill(layer_02)
-                .border_sides([0.0, 0.0, 1.0, 0.0], border_weak)
-        } else {
-            header_base.radius(inner_r).fill(layer_01)
-        };
-        let summary_el = text(summary_live.get().as_ref())
-            .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
-            .color(muted_c)
-            .single_line()
-            .live_text_reflow(&summary_live);
-        h.hover_fill(hover_c)
-            .on_press(on_toggle)
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(chevron, 14.0).color(muted_c))
-                    .child(
+    let primary_c = p.primary;
+    let header = rune::memo(
+        format!("{key}-header"),
+        (open, k.dark, reduced_motion),
+        move || {
+            let header_base = row()
+                .w_full()
+                .px(14.0)
+                .py(6.0)
+                .center_y()
+                .justify_between()
+                .gap(12.0);
+            let h = if open {
+                header_base
+                    .corners([inner_r, inner_r, 0.0, 0.0])
+                    .fill(layer_02)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], border_weak)
+            } else {
+                header_base.radius(inner_r).fill(layer_01)
+            };
+            let chevron_el = icon(&icons::CHEVRON_RIGHT, 15.0)
+                .key(chevron_key)
+                .color(if open { primary_c } else { muted_c })
+                .rotate(if open { FRAC_PI_2 } else { 0.0 })
+                .rotate_motion(if reduced_motion {
+                    Anim::INSTANT
+                } else {
+                    Anim::new(Curve::Tween {
+                        duration: 0.18,
+                        easing: Easing::EASE_OUT,
+                    })
+                });
+            let summary_el = text(summary_live.get().as_ref())
+                .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
+                .color(muted_c)
+                .single_line()
+                .live_text_reflow(&summary_live);
+            h.hover_fill(hover_c)
+                .on_press(on_toggle)
+                .child(
+                    row().gap(8.0).center_y().child(chevron_el).child(
                         text(title_owned)
-                            .font(TextStyle::new(13.0, 600.0))
+                            .font(TextStyle::new(13.5, 600.0))
                             .color(text_c),
                     ),
-            )
-            .child(summary_el)
-    });
+                )
+                .child(summary_el)
+        },
+    );
 
-    let mut card = card_frame(k).key(format!("{key}-card")).child(header);
+    let mut card = card_frame_open(k, p, open)
+        .key(format!("{key}-card"))
+        .child(header);
     if !open {
         return card;
     }
@@ -145,7 +269,7 @@ fn chart_card(k: &Kit, p: &ThemePalette, spec: ChartCardSpec<'_>) -> El {
         )
         .child(xfooter);
 
-    let mut body = col().w_full().px(12.0).py(10.0).gap(6.0).child(plot);
+    let mut body = col().w_full().px(12.0).py(8.0).gap(6.0).child(plot);
     if let Some(footer_el) = footer {
         body = body.child(footer_el);
     }
@@ -155,18 +279,18 @@ fn chart_card(k: &Kit, p: &ThemePalette, spec: ChartCardSpec<'_>) -> El {
 
 fn legend_item_live(k: &Kit, color: Color, label: &str, value: &LiveText) -> El {
     row()
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
-        .child(el().size(10.0, 10.0).radius(2.0).fill(color))
+        .child(el().size(10.0, 10.0).radius(k.radius.xs).fill(color))
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(12.0, 400.0))
                 .color(k.c.text_base),
         )
         .child(
             text(value.get().as_ref())
-                .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
-                .color(k.c.text_muted)
+                .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
+                .color(k.c.text_base)
                 .single_line()
                 .live_text_reflow(value),
         )
@@ -176,6 +300,7 @@ pub fn resources_view(
     s: &State,
     k: &Kit,
     dark: bool,
+    reduced_motion: bool,
     reduced_transparency: bool,
     budget: &ResourcesBudget,
 ) -> El {
@@ -192,22 +317,25 @@ pub fn resources_view(
     let core_lives: Vec<LiveText> = (0..cores).map(|c| s.res_live.core_text(c)).collect();
     let highlighted_core = s.highlighted_core;
     let xs_radius = k.radius.xs;
+    let sm_radius = k.radius.sm;
     let text_base = k.c.text_base;
+    let text_body = k.c.text_weak;
     let text_muted = k.c.text_muted;
+    let swatch_border = Color { a: 0.5, ..p.border };
     let hover_bg = k.c.hover;
     let legend = rune::memo(
         "cpu-legend-memo",
         (cores, highlighted_core, dark),
         move || {
-            let mut row_wrap = row().w_full().flex_wrap().gap(8.0);
+            let mut row_wrap = row().w_full().flex_wrap().gap(6.0);
             for (core, core_live) in core_lives.iter().enumerate() {
                 let active = highlighted_core == Some(core);
                 let mut item = row()
                     .key(format!("cpu-leg-{core}"))
-                    .w(122.0)
+                    .w(130.0)
                     .px(4.0)
-                    .py(1.0)
-                    .radius(xs_radius)
+                    .py(2.0)
+                    .radius(sm_radius)
                     .gap(6.0)
                     .center_y()
                     .on_hover_change(move |s: &mut State, inside, tx: &mut Tx| {
@@ -235,21 +363,27 @@ pub fn resources_view(
                                 .set_frame(f, false, true, tx.clock(), s.prefs.res_interval);
                         }
                     })
-                    .child(el().size(10.0, 10.0).radius(2.0).fill(p.cpu_core(core)))
+                    .child(
+                        el().size(22.0, 14.0)
+                            .radius(xs_radius)
+                            .fill(p.cpu_core(core))
+                            .border(1.0, swatch_border),
+                    )
                     .child(
                         text(format!("CPU{}", core + 1))
                             .w(40.0)
-                            .font(TextStyle::new(12.0, 500.0))
-                            .color(text_base)
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(text_body)
                             .single_line(),
                     )
                     .child(
-                        text("100.0%")
-                            .grow(1.0)
-                            .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
-                            .color(text_muted)
-                            .single_line()
-                            .live_text(core_live),
+                        row().w(48.0).justify_end().child(
+                            text("100.0%")
+                                .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
+                                .color(text_base)
+                                .single_line()
+                                .live_text(core_live),
+                        ),
                     );
                 if active {
                     item = item.fill(hover_bg);
@@ -280,6 +414,7 @@ pub fn resources_view(
             pts,
             interval: prefs.res_interval,
             footer: Some(legend),
+            reduced_motion,
             reduced_transparency,
         },
     );
@@ -303,7 +438,7 @@ pub fn resources_view(
         (mem_tenths, has_cgroup, dark),
         move || {
             let info = col()
-                .gap(1.0)
+                .gap(2.0)
                 .child(
                     text("内存")
                         .font(TextStyle::new(13.0, 600.0))
@@ -311,31 +446,27 @@ pub fn resources_view(
                 )
                 .child(
                     text(mem_detail_live.get().as_ref())
-                        .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
-                        .color(k_mem.c.text_muted)
+                        .font(TextStyle::new(12.5, 400.0).features("'tnum' 1"))
+                        .color(k_mem.c.text_base)
                         .single_line()
                         .live_text_reflow(&mem_detail_live),
                 )
                 .child(
                     text(mem_extra_live.get().as_ref())
-                        .font(TextStyle::new(11.5, 400.0).features("'tnum' 1"))
+                        .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
                         .color(k_mem.c.text_muted)
                         .single_line()
                         .live_text_reflow(&mem_extra_live),
                 );
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    ProgressCircle::new((mem_used_pct / 100.0) as f32)
-                        .size(46.0)
-                        .thickness(6.0)
-                        .color(p.chart_mem)
-                        .track_color(p.bar_track)
-                        .label("内存")
-                        .build(&k_mem),
-                )
-                .child(info)
+            let frac = (mem_used_pct / 100.0).clamp(0.0, 1.0);
+            let ring = el()
+                .key("mem-donut-ring")
+                .role("progressbar")
+                .label("内存使用率环形图")
+                .range_value((frac * 1e4).round() / 1e4, 0.0, 1.0)
+                .size(46.0, 46.0)
+                .shape(donut_shape(mem_used_pct, 46.0, p.chart_mem, p.bar_track));
+            row().gap(12.0).center_y().child(ring).child(info)
         },
     );
 
@@ -344,7 +475,7 @@ pub fn resources_view(
     let swap_used_pct = mem.swap_percent();
     let swap_donut = rune::memo("swap-donut-memo", (swap_tenths, dark), move || {
         let info = col()
-            .gap(1.0)
+            .gap(2.0)
             .child(
                 text("交换空间")
                     .font(TextStyle::new(13.0, 600.0))
@@ -352,29 +483,25 @@ pub fn resources_view(
             )
             .child(
                 text(swap_detail_live.get().as_ref())
-                    .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
-                    .color(k_swap.c.text_muted)
+                    .font(TextStyle::new(12.5, 400.0).features("'tnum' 1"))
+                    .color(k_swap.c.text_base)
                     .single_line()
                     .live_text_reflow(&swap_detail_live),
             );
-        row()
-            .gap(10.0)
-            .center_y()
-            .child(
-                ProgressCircle::new((swap_used_pct / 100.0) as f32)
-                    .size(46.0)
-                    .thickness(6.0)
-                    .color(p.chart_swap)
-                    .track_color(p.bar_track)
-                    .label("交换空间")
-                    .build(&k_swap),
-            )
-            .child(info)
+        let frac = (swap_used_pct / 100.0).clamp(0.0, 1.0);
+        let ring = el()
+            .key("swap-donut-ring")
+            .role("progressbar")
+            .label("交换空间使用率环形图")
+            .range_value((frac * 1e4).round() / 1e4, 0.0, 1.0)
+            .size(46.0, 46.0)
+            .shape(donut_shape(swap_used_pct, 46.0, p.chart_swap, p.bar_track));
+        row().gap(12.0).center_y().child(ring).child(info)
     });
 
     let mem_footer = row()
         .w_full()
-        .px(4.0)
+        .px(8.0)
         .gap(32.0)
         .child(el().grow(1.0).child(mem_donut))
         .child(el().grow(1.0).child(swap_donut));
@@ -399,6 +526,7 @@ pub fn resources_view(
             pts,
             interval: prefs.res_interval,
             footer: Some(mem_footer),
+            reduced_motion,
             reduced_transparency,
         },
     );
@@ -446,7 +574,7 @@ pub fn resources_view(
                         .gap(2.0)
                         .child(
                             row()
-                                .gap(10.0)
+                                .gap(12.0)
                                 .center_y()
                                 .child(
                                     text(title)
@@ -455,7 +583,7 @@ pub fn resources_view(
                                 )
                                 .child(
                                     text(rate_live.get().as_ref())
-                                        .font(TextStyle::new(12.5, 500.0).features("'tnum' 1"))
+                                        .font(TextStyle::new(12.5, 400.0).features("'tnum' 1"))
                                         .color(text_base)
                                         .single_line()
                                         .live_text_reflow(&rate_live),
@@ -463,7 +591,7 @@ pub fn resources_view(
                         )
                         .child(
                             row()
-                                .gap(10.0)
+                                .gap(12.0)
                                 .center_y()
                                 .child(
                                     text(total_label)
@@ -472,7 +600,7 @@ pub fn resources_view(
                                 )
                                 .child(
                                     text(total_live.get().as_ref())
-                                        .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
+                                        .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
                                         .color(text_base)
                                         .single_line()
                                         .live_text_reflow(&total_live),
@@ -482,7 +610,7 @@ pub fn resources_view(
         };
         row()
             .w_full()
-            .px(4.0)
+            .px(8.0)
             .gap(32.0)
             .child(net_badge(
                 &icons::ARROW_DOWN,
@@ -522,6 +650,7 @@ pub fn resources_view(
             pts,
             interval: prefs.res_interval,
             footer: Some(net_footer),
+            reduced_motion,
             reduced_transparency,
         },
     );
@@ -547,18 +676,18 @@ pub fn resources_view(
     let disk_footer = rune::memo("disk-footer-memo", dark, move || {
         row()
             .w_full()
-            .px(4.0)
-            .gap(24.0)
+            .px(8.0)
+            .gap(32.0)
             .child(legend_item_live(
                 &k_disk,
                 p.chart_disk_read,
-                "磁盘读取",
+                "读取",
                 &disk_read_live,
             ))
             .child(legend_item_live(
                 &k_disk,
                 p.chart_disk_write,
-                "磁盘写入",
+                "写入",
                 &disk_write_live,
             ))
     });
@@ -583,6 +712,7 @@ pub fn resources_view(
             pts,
             interval: prefs.res_interval,
             footer: Some(disk_footer),
+            reduced_motion,
             reduced_transparency,
         },
     );
@@ -590,7 +720,7 @@ pub fn resources_view(
     col()
         .key("resources")
         .w_full()
-        .gap(10.0)
+        .gap(8.0)
         .child(cpu_card)
         .child(mem_card)
         .child(net_card)
@@ -624,10 +754,11 @@ fn state_badge(k: &Kit, state: ProcessState, label: &'static str) -> El {
         ),
         _ => (k.c.text_muted, k.c.layer_02),
     };
-    el().px(7.0)
+    el().px(8.0)
         .py(2.0)
-        .radius(k.radius.sm)
+        .radius(k.radius.md)
         .fill(bg)
+        .border(1.0, k.c.border_base)
         .child(text(label).font(TextStyle::new(11.0, 500.0)).color(fg))
 }
 
@@ -1005,7 +1136,7 @@ pub fn processes_view(s: &State, k: &Kit) -> El {
         )
         .child(
             text(filter_label)
-                .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
+                .font(TextStyle::new(12.0, 400.0).features("'tnum' 1"))
                 .color(k.c.text_muted),
         )
         .child(
@@ -1116,6 +1247,7 @@ pub fn filesystems_view(s: &State, k: &Kit, dark: bool) -> El {
         table = table.column(col_def);
     }
 
+    let sm_radius = k.radius.sm;
     let table = table
         .cell(move |_: &State, i, col| {
             let f = &fs_cell[i];
@@ -1128,13 +1260,21 @@ pub fn filesystems_view(s: &State, k: &Kit, dark: bool) -> El {
                         .child(icon(&icons::DISC, 14.0).color(p.muted))
                         .child(
                             text(f.device.clone())
-                                .font(TextStyle::new(12.5, 500.0))
+                                .font(TextStyle::new(12.5, 400.0))
                                 .color(p.text)
                                 .single_line()
                                 .elide_middle(),
                         ),
                 ),
-                Some(FsSortKey::Directory) => Cell::text(f.mount_point.display().to_string()),
+                Some(FsSortKey::Directory) => Cell::el(
+                    row().w_full().center_y().child(
+                        text(f.mount_point.display().to_string())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(p.text)
+                            .single_line()
+                            .elide_middle(),
+                    ),
+                ),
                 Some(FsSortKey::Type) => Cell::text(f.fs_type.clone()).muted(),
                 Some(FsSortKey::Total) => {
                     Cell::text(TelemetryFormat::bytes(f.total_bytes, iec)).mono()
@@ -1152,21 +1292,33 @@ pub fn filesystems_view(s: &State, k: &Kit, dark: bool) -> El {
                     let pct = f.used_percent();
                     let tone = p.capacity_tone(pct);
                     let pct_f = (pct / 100.0).clamp(0.0, 1.0) as f32;
+                    let inner_r = (sm_radius - 1.0).max(0.0);
+                    // 外层 `clip_rounded` 沿边框内侧（padding box）裁剪，内层再内缩 1pt，
+                    // 确保 0%<pct<5% 与 100% 时填充均不压住外框 1pt 描边且圆角贴合。
+                    let mut track = el()
+                        .w_full()
+                        .h(18.0)
+                        .radius(sm_radius)
+                        .fill(p.bar_track)
+                        .border(1.0, p.border)
+                        .clip_rounded(sm_radius);
+                    if pct_f > 0.0 {
+                        track = track.child(
+                            el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                                .clip_rounded(inner_r)
+                                .child(el().h_full().w_frac(pct_f).radius(inner_r).fill(tone)),
+                        );
+                    }
                     Cell::el(
-                        el().w_full()
-                            .h(18.0)
-                            .radius(4.0)
-                            .fill(p.bar_track)
-                            .child(el().h_full().w_frac(pct_f.max(0.02)).radius(4.0).fill(tone))
-                            .child(
-                                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                                    .center()
-                                    .child(
-                                        text(format!("{pct:.0}%"))
-                                            .font(TextStyle::new(11.0, 700.0).features("'tnum' 1"))
-                                            .color(if pct >= 48.0 { p.primary_fg } else { p.text }),
-                                    ),
-                            ),
+                        track.child(
+                            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                .center()
+                                .child(
+                                    text(format!("{pct:.0}%"))
+                                        .font(TextStyle::new(11.0, 600.0).features("'tnum' 1"))
+                                        .color(if pct >= 56.0 { p.primary_fg } else { p.text }),
+                                ),
+                        ),
                     )
                 }
                 None => Cell::text(""),

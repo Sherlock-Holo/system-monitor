@@ -21,23 +21,25 @@ use crate::theme::ThemePalette;
 
 /// 资源页默认视口估宽（用于启动首帧图表宽度初始化）。
 pub const DEFAULT_VIEWPORT_W: f32 = 1720.0;
-pub const DEFAULT_VIEWPORT_H: f32 = 953.0;
+pub const DEFAULT_VIEWPORT_H: f32 = 919.0;
 pub const COMPACT_TICKS_THRESHOLD: f32 = 96.0;
 pub const MIN_CHART_HEIGHT: f32 = 64.0;
-const OUTER_PADDING_Y: f32 = 28.0;
-const CARD_GAP_TOTAL_Y: f32 = 30.0;
-const CARD_HEADER_H: f32 = 36.0;
+const OUTER_PADDING_Y: f32 = 20.0;
+const CARD_GAP_TOTAL_Y: f32 = 24.0;
+const CARD_HEADER_H: f32 = 29.0;
 const CARD_BORDER_Y: f32 = 2.0;
-const BODY_PADDING_Y: f32 = 20.0;
+const BODY_PADDING_Y: f32 = 16.0;
 const X_AXIS_FOOTER_H: f32 = 16.0;
 const PLOT_FOOTER_GAP_Y: f32 = 6.0;
-const LEGEND_CELL_STRIDE_W: f32 = 130.0;
+const LEGEND_CELL_STRIDE_W: f32 = 136.0;
+const LEGEND_COL_GAP_X: f32 = 6.0;
 const LEGEND_ROW_H: f32 = 18.0;
-const LEGEND_ROW_GAP_Y: f32 = 8.0;
-const LEGEND_TOP_MARGIN_Y: f32 = 10.0;
-const MEM_FOOTER_H: f32 = 58.0;
-const NET_FOOTER_H: f32 = 46.0;
-const DISK_FOOTER_H: f32 = 26.0;
+// 与 `views.rs` 中 `row().flex_wrap().gap(6.0)` 实际行间距严格一致。
+const LEGEND_ROW_GAP_Y: f32 = 6.0;
+const LEGEND_CHROME_W: f32 = 52.0;
+const MEM_FOOTER_H: f32 = 50.0;
+const NET_FOOTER_H: f32 = 38.0;
+const DISK_FOOTER_H: f32 = 18.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -1115,14 +1117,13 @@ pub fn resources_layout_budget(s: &State) -> ResourcesBudget {
         DEFAULT_VIEWPORT_H
     };
     let cores = s.res.core_count.max(1);
-    let legend_avail = (avail_w - 56.0).max(122.0);
-    let per_row = ((legend_avail + LEGEND_ROW_GAP_Y) / LEGEND_CELL_STRIDE_W)
+    let legend_avail = (avail_w - LEGEND_CHROME_W).max(130.0);
+    let per_row = ((legend_avail + LEGEND_COL_GAP_X) / LEGEND_CELL_STRIDE_W)
         .floor()
         .max(1.0) as usize;
     let legend_rows = cores.div_ceil(per_row);
-    let cpu_footer_h = LEGEND_TOP_MARGIN_Y
-        + legend_rows as f32 * LEGEND_ROW_H
-        + legend_rows.saturating_sub(1) as f32 * LEGEND_ROW_GAP_Y;
+    let cpu_footer_h =
+        legend_rows as f32 * LEGEND_ROW_H + legend_rows.saturating_sub(1) as f32 * LEGEND_ROW_GAP_Y;
 
     let open = [s.cpu_open, s.mem_open, s.net_open, s.disk_open];
     let footers = [cpu_footer_h, MEM_FOOTER_H, NET_FOOTER_H, DISK_FOOTER_H];
@@ -1243,7 +1244,7 @@ pub fn build_cpu_frame(
             stroke_width,
             fill: prefs
                 .cpu_stacked_area
-                .then_some(rune::Color { a: 0.28, ..stroke }),
+                .then_some(rune::Color { a: 0.32, ..stroke }),
             points: sp,
         });
     }
@@ -1319,7 +1320,7 @@ pub fn build_mem_frame(
                 stroke: p.chart_mem,
                 stroke_width: 2.0,
                 fill: Some(rune::Color {
-                    a: 0.14,
+                    a: 0.12,
                     ..p.chart_mem
                 }),
                 points: mem_pts,
@@ -1402,7 +1403,7 @@ pub fn build_net_frame(
                 stroke: p.chart_net_rx,
                 stroke_width: 2.0,
                 fill: Some(rune::Color {
-                    a: 0.14,
+                    a: 0.12,
                     ..p.chart_net_rx
                 }),
                 points: rx,

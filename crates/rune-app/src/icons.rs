@@ -131,12 +131,6 @@ lucide!(
     r#"<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/>"#
 );
 lucide!(
-    CHEVRON_DOWN,
-    "chevron-down",
-    2,
-    r#"<path d="m6 9 6 6 6-6"/>"#
-);
-lucide!(
     CHEVRON_RIGHT,
     "chevron-right",
     2,
@@ -165,4 +159,23 @@ lucide!(
     "monitor",
     2,
     r#"<rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>"#
+);
+lucide!(WIN_MINIMIZE, "win-minimize", 2.4, r#"<path d="M5 12h14"/>"#);
+lucide!(
+    WIN_MAXIMIZE,
+    "win-maximize",
+    2.4,
+    r#"<rect x="5" y="5" width="14" height="14" rx="2"/>"#
+);
+lucide!(
+    WIN_RESTORE,
+    "win-restore",
+    2.4,
+    r#"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
+);
+lucide!(
+    WIN_CLOSE,
+    "win-close",
+    2.4,
+    r#"<path d="M6 6l12 12"/><path d="M18 6L6 18"/>"#
 );

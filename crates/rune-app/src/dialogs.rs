@@ -13,7 +13,7 @@ use crate::state::{DialogKind, Prefs, PrefsTab, State, Tab, ThemeMode, ToastTone
 use crate::sys::linux::SystemClock;
 use crate::sys::{PriorityLevel, ProcessFilter, ProcessIdentity, ProcessSignal, TelemetryFormat};
 use crate::theme::{BlurTokens, ThemePalette};
-use crate::views::solid_rule;
+use crate::views::{nav_segmented_control, solid_rule};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KvValueStyle {
@@ -384,6 +384,8 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
     let prefs = &s.prefs;
     match tab {
         PrefsTab::Resources => {
+            let p = ThemePalette::for_mode(k.dark);
+            let seg_kit = p.segmented_kit(k);
             let theme_seg =
                 SegmentedControl::new(&["跟随系统", "浅色", "深色"], Some(prefs.theme as usize))
                     .key("pref-theme")
@@ -393,7 +395,7 @@ fn preferences_body(s: &State, tab: PrefsTab, k: &Kit) -> El {
                         s.prefs.theme = ThemeMode::from_usize(i);
                         tx.request_poll();
                     })
-                    .build(k);
+                    .build(&seg_kit);
 
             let res_nf = NumberField::new(&s.res_interval_nf)
                 .label("资源页更新间隔秒数")
@@ -1117,18 +1119,17 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
     let (title, center_tabs, width, body, footer): (String, Option<El>, f32, El, Option<El>) =
         match kind {
             DialogKind::Preferences(tab) => {
-                let tabs = SegmentedControl::new(&["资源", "进程", "文件系统"], Some(tab as usize))
-                    .key("prefs-tabs")
-                    .fit()
-                    .icons(&[
-                        Some(&icons::ACTIVITY),
-                        Some(&icons::CPU),
-                        Some(&icons::HARD_DRIVE),
-                    ])
-                    .on_pick(|s: &mut State, i, _tx: &mut Tx| {
+                let tabs = nav_segmented_control(
+                    "prefs-tabs",
+                    &["资源(R)", "进程(P)", "文件系统(F)"],
+                    &[&icons::ACTIVITY, &icons::CPU, &icons::HARD_DRIVE],
+                    tab as usize,
+                    k,
+                    p,
+                    |s: &mut State, i, _tx: &mut Tx| {
                         s.open_dialog(DialogKind::Preferences(PrefsTab::from_usize(i)));
-                    })
-                    .build(k);
+                    },
+                );
                 (
                     "首选项".to_owned(),
                     Some(tabs),

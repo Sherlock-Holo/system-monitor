@@ -16,8 +16,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{
-    Color, El, LineCap, Live, LiveText, Path, Shape, ShapeGradient, TextStyle, Tween, Tx, canvas,
-    el, text,
+    Color, El, LineCap, Live, LiveText, Path, Shape, TextStyle, Tween, Tx, canvas, el, text,
 };
 use rune_kit::Kit;
 
@@ -302,7 +301,10 @@ impl RollingChart {
         let hover_chart = self.clone();
         let leave_chart = self.clone();
 
-        let grid = Color { a: 0.12, ..p.text };
+        let grid = Color {
+            a: 0.65,
+            ..p.border
+        };
         let cross = Color { a: 0.45, ..p.text };
 
         // 画布宽 = 视口宽 + 一格，向上取整到整数 pt：
@@ -629,10 +631,7 @@ fn paint(
 
         if let Some(fill) = series.fill {
             let area = area_path(&coords, frame.smooth, PAD_Y, bottom);
-            let clear = Color { a: 0.0, ..fill };
-            let gradient =
-                ShapeGradient::linear([0.0, PAD_Y], [0.0, height], [(0.0, fill), (1.0, clear)]);
-            shape = shape.fill_path_gradient(&area, gradient);
+            shape = shape.fill_path(&area, fill);
         }
 
         let line = if frame.smooth {

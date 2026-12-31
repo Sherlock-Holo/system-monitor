@@ -6,9 +6,21 @@
 use std::sync::OnceLock;
 
 use rune::{Color, Theme, rune_json};
-use rune_kit::{Kit, PopupBackdrop, Radius};
+use rune_kit::{Kit, PopupBackdrop, Radius, SegmentedLook, SegmentedMetrics};
 
 const THEME_JSON: &str = include_str!("../../../theme.json");
+
+/// 红绿灯标题栏三颗圆形控制按钮的固定窗口框架色（对齐 `crates/nsh-csd/src/title_bar.rs`），
+/// 独立于 `theme.json` 业务语义色板，仅用于窗口控制按钮及其悬停光晕。
+pub fn win_btn_minimize() -> Color {
+    Color::srgb_u8(0xf1, 0xbe, 0x3e)
+}
+pub fn win_btn_maximize() -> Color {
+    Color::srgb_u8(0x27, 0xa6, 0x7e)
+}
+pub fn win_btn_close() -> Color {
+    Color::srgb_u8(0xe9, 0x54, 0x58)
+}
 
 /// 统一动效与浮层毛玻璃令牌（与 NSH 版 `DESIGN.md` / `MotionTokens` 对齐）。
 pub struct BlurTokens;
@@ -64,6 +76,10 @@ pub struct ThemePalette {
     pub card: Color,
     pub surface: Color,
     pub popover: Color,
+    pub titlebar: Color,
+    pub titlebar_border: Color,
+    pub titlebar_fg: Color,
+    pub titlebar_inactive: Color,
     pub text: Color,
     pub ink_body: Color,
     pub ink_subtle: Color,
@@ -145,6 +161,10 @@ impl ThemePalette {
             card: tok("card"),
             surface: tok("sidebar"),
             popover: tok("popover"),
+            titlebar: tok("titlebar"),
+            titlebar_border: tok("titlebar-border"),
+            titlebar_fg: tok("titlebar-foreground"),
+            titlebar_inactive: tok("titlebar-inactive"),
             text: tok("foreground"),
             ink_body: tok("ink-body"),
             ink_subtle: tok("ink-subtle"),
@@ -206,6 +226,8 @@ impl ThemePalette {
         k.c.bg_deep = self.surface;
         k.c.layer_01 = self.card;
         k.c.layer_02 = self.surface;
+        k.c.layer_03 = self.bar_track;
+        k.c.layer_04 = self.border_strong;
         k.c.surface_base = self.card;
         k.c.surface_raised = self.popover;
         k.c.surface_raised_base = self.popover;
@@ -218,8 +240,37 @@ impl ThemePalette {
         k.c.icon_weaker = self.ink_subtle;
         k.c.border_base = self.border;
         k.c.border_weak = self.border;
+        k.c.border_muted = self.border;
         k.c.border_strong = self.border_strong;
-        k.c.bg_accent = self.accent_bg;
+        k.c.hover = self.accent_bg;
+        // `rune-kit` 的 `Switch` 开启态轨道、`Slider` 已填充轨道、`Radio` 等主强调控件均读取 `bg_accent`，
+        // `ButtonVariant::Submit` / `Contrast` 读取 `bg_icon_button_contrast` / `bg_contrast` 并配对
+        // `submit_fg` / `submit_icon` / `text_contrast`。统一绑定至 `primary` / `primary_fg`，
+        // 避免误用悬停浅底色 `accent` 或与 `Kit::neutral` 默认 `t.text` 跨来源耦合。
+        let (submit_highlight, state_hover, state_pressed) = if dark {
+            (
+                k.c.white.alpha(0.2),
+                k.c.white.alpha(0.12),
+                k.c.white.alpha(0.2),
+            )
+        } else {
+            (
+                Color::TRANSPARENT,
+                k.c.black.alpha(0.08),
+                k.c.black.alpha(0.16),
+            )
+        };
+        k.c.bg_accent = self.primary;
+        k.c.bg_contrast = self.primary;
+        k.c.bg_icon_button_contrast = self.primary;
+        k.c.submit_highlight = submit_highlight;
+        k.c.submit_hover = state_hover;
+        k.c.contrast_hover = state_hover;
+        k.c.contrast_pressed = state_pressed;
+        k.c.submit_fg = self.primary_fg;
+        k.c.submit_icon = self.primary_fg;
+        k.c.text_contrast = self.primary_fg;
+        k.c.knob_on = self.primary_fg;
         k.c.text_accent = self.primary;
         k.c.icon_accent = self.primary;
         k.c.border_focus = self.primary;
@@ -247,6 +298,33 @@ impl ThemePalette {
             ));
         }
 
+        k
+    }
+
+    /// 克隆专供 `SegmentedControl` 使用的局部 `Kit`，避免修改全局 `k.ty.ui` 影响其他控件正文。
+    pub fn segmented_kit(&self, base: &Kit) -> Kit {
+        let mut k = base.clone();
+        k.ty.ui.weight = 500.0;
+        k.metrics.segmented = Some(SegmentedMetrics {
+            height: 34.0,
+            padding_x: 12.0,
+            radius: self.radius,
+            inset: 4.0,
+            gap: 4.0,
+        });
+        k.metrics.segmented_look = Some(SegmentedLook {
+            track_fill: self.surface,
+            track_border_width: 1.0,
+            track_border_color: self.border,
+            indicator_fill: self.card,
+            indicator_border_width: 1.0,
+            indicator_border_color: self.border_strong,
+            indicator_elevated: true,
+            hover_fill: self.accent_bg,
+            active_ink: self.text,
+            inactive_ink: self.muted,
+            flat: true,
+        });
         k
     }
 

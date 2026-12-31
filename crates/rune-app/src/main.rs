@@ -17,15 +17,199 @@ mod theme;
 mod views;
 
 use dialogs::{dialog_layer, main_menu_trigger, process_menu};
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{IconButton, IconButtonVariant, Kit, SegmentedControl};
+use rune::{
+    Anim, App, AppSpec, Color, Curve, Cx, Easing, El, Icon, Key, KeyEvent, ScrollSpec, Shadow,
+    TextStyle, Titlebar, Tx, col, el, icon, row, text,
+};
+use rune_kit::{IconButton, IconButtonVariant, Kit};
 use state::{
     DEFAULT_VIEWPORT_H, DEFAULT_VIEWPORT_W, DialogKind, PrefsTab, State, Tab, ToastTone, poll,
     resources_layout_budget, visible_procs,
 };
 use sys::ProcessSignal;
-use theme::{ThemeFonts, ThemePalette};
-use views::{filesystems_view, processes_view, resources_view};
+use theme::{ThemeFonts, ThemePalette, win_btn_close, win_btn_maximize, win_btn_minimize};
+use views::{filesystems_view, nav_segmented_control, processes_view, resources_view};
+
+/// 标题栏高度（pt，对齐 `nsh-csd` 与 `src/ui/shell.rs`）。
+const WINDOW_TITLEBAR_H: f32 = 34.0;
+/// 导航工具栏高度（pt，对齐 `src/ui/shell.rs`）。
+const NAV_TOOLBAR_H: f32 = 46.0;
+/// 交通灯圆形窗口按钮直径与图标尺寸（pt，对齐 `crates/nsh-csd/src/title_bar.rs`）。
+const TRAFFIC_BTN_SIZE: f32 = 16.0;
+const TRAFFIC_ICON_SIZE: f32 = 9.0;
+const TRAFFIC_BTN_GAP: f32 = 14.0;
+
+struct TrafficLightSpec {
+    key: &'static str,
+    icon: &'static Icon,
+    label: &'static str,
+    color: Color,
+    on_press: fn(&mut State, &mut Tx),
+}
+
+fn traffic_light_button(
+    spec: TrafficLightSpec,
+    inactive_color: Color,
+    focus_ring_color: Color,
+    focused: bool,
+    reduced_motion: bool,
+) -> El {
+    let TrafficLightSpec {
+        key,
+        icon: ic,
+        label,
+        color: base_color,
+        on_press,
+    } = spec;
+    let hover_anim = if reduced_motion {
+        Anim::INSTANT
+    } else {
+        Anim::new(Curve::Tween {
+            duration: 0.15,
+            easing: Easing::EASE_OUT,
+        })
+    };
+    let fill = if focused { base_color } else { inactive_color };
+    let glow = Color {
+        a: 0.4,
+        ..base_color
+    };
+    let radius = TRAFFIC_BTN_SIZE * 0.5;
+    let mut btn = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .hover_group_pointer()
+        .focusable(true)
+        .focus_ring(2.0, 2.0, focus_ring_color)
+        .focus_ring_radius(radius + 4.0)
+        .size(TRAFFIC_BTN_SIZE, TRAFFIC_BTN_SIZE)
+        .radius(radius)
+        .center()
+        .no_window_drag()
+        .hover_motion(hover_anim, hover_anim)
+        .hover_scale(1.3)
+        .on_press(on_press);
+    if focused {
+        // 悬停才显影的彩色光晕层（对齐 `nsh-csd/src/title_bar.rs:384-391`），静止态透明；
+        // 用同色实心底圆承载投影并被上层圆面遮住内部，确保外晕在不同后端行为一致。
+        btn = btn.child(
+            el().key(format!("{key}-glow"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(radius)
+                .fill(fill)
+                .box_shadow(Shadow {
+                    y: 1.0,
+                    blur: 4.0,
+                    color: glow,
+                    ..Shadow::default()
+                })
+                .group_opacity(0.0, 1.0)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+    btn.child(
+        el().key(format!("{key}-fill"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(radius)
+            .fill(fill)
+            .inert()
+            .a11y_hidden(),
+    )
+    .child(
+        // 固定纯白符号对比色（对齐 `crates/nsh-csd/src/title_bar.rs`），不属于业务语义色板。
+        icon(ic, TRAFFIC_ICON_SIZE)
+            .key(format!("{key}-icon"))
+            .color(Color::WHITE)
+            .group_opacity(0.0, 1.0)
+            .a11y_hidden(),
+    )
+}
+
+/// 自定义红绿灯标题栏（整条可拖动、标题居中、右侧黄/绿/红圆形窗口控制按钮）。
+fn window_titlebar(p: &ThemePalette, focused: bool, maximized: bool, reduced_motion: bool) -> El {
+    let title_color = if focused {
+        p.titlebar_fg
+    } else {
+        p.titlebar_inactive
+    };
+    let (max_icon, max_label) = if maximized {
+        (&icons::WIN_RESTORE, "还原")
+    } else {
+        (&icons::WIN_MAXIMIZE, "最大化")
+    };
+    let controls = row()
+        .key("window-controls")
+        .gap(TRAFFIC_BTN_GAP)
+        .pl(8.0)
+        .pr(10.0)
+        .center_y()
+        .no_window_drag()
+        .child(traffic_light_button(
+            TrafficLightSpec {
+                key: "win-btn-min",
+                icon: &icons::WIN_MINIMIZE,
+                label: "最小化",
+                color: win_btn_minimize(),
+                on_press: |_, tx| tx.minimize(),
+            },
+            p.titlebar_inactive,
+            p.primary,
+            focused,
+            reduced_motion,
+        ))
+        .child(traffic_light_button(
+            TrafficLightSpec {
+                key: "win-btn-max",
+                icon: max_icon,
+                label: max_label,
+                color: win_btn_maximize(),
+                on_press: |_, tx| tx.toggle_maximized(),
+            },
+            p.titlebar_inactive,
+            p.primary,
+            focused,
+            reduced_motion,
+        ))
+        .child(traffic_light_button(
+            TrafficLightSpec {
+                key: "win-btn-close",
+                icon: &icons::WIN_CLOSE,
+                label: "关闭",
+                color: win_btn_close(),
+                on_press: |_, tx| tx.close_window(),
+            },
+            p.titlebar_inactive,
+            p.primary,
+            focused,
+            reduced_motion,
+        ));
+
+    row()
+        .key("window-titlebar")
+        .w_full()
+        .h(WINDOW_TITLEBAR_H)
+        .center_y()
+        .justify_end()
+        .fill(p.titlebar)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.titlebar_border)
+        .window_drag()
+        .child(controls)
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .inert()
+                .a11y_hidden()
+                .child(
+                    text("系统监视器")
+                        .key("window-title")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(title_color)
+                        .single_line(),
+                ),
+        )
+}
 
 fn toast_bar(s: &State, k: &Kit, p: &ThemePalette, reduced_transparency: bool) -> Option<El> {
     let (msg, tone, _) = s.toast.as_ref()?;
@@ -70,6 +254,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.prefs.theme.is_dark(cx.system_dark());
     let reduced_motion = cx.system_reduced_motion();
     let reduced_transparency = cx.system_reduced_transparency();
+    let focused = cx.window_focused();
+    let maximized = cx.is_maximized();
+    let full_screen = cx.is_full_screen();
 
     s.dark.set(dark);
     s.system_reduced_motion.set(reduced_motion);
@@ -81,14 +268,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k_tabs = k.clone();
     let cur_tab = s.tab;
     let tabs = rune::memo("main-tabs", (cur_tab, dark), move || {
-        SegmentedControl::new(&["资源", "进程", "文件系统"], Some(cur_tab as usize))
-            .fit()
-            .icons(&[
-                Some(&icons::ACTIVITY),
-                Some(&icons::CPU),
-                Some(&icons::HARD_DRIVE),
-            ])
-            .on_pick(|s: &mut State, i, tx: &mut Tx| {
+        nav_segmented_control(
+            "main-tabs",
+            &["资源(R)", "进程(P)", "文件系统(F)"],
+            &[&icons::ACTIVITY, &icons::CPU, &icons::HARD_DRIVE],
+            cur_tab as usize,
+            &k_tabs,
+            p,
+            |s: &mut State, i, tx: &mut Tx| {
                 s.tab = Tab::from_usize(i);
                 if s.tab == Tab::Processes {
                     s.last_proc = f64::NEG_INFINITY;
@@ -98,8 +285,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.charts_dirty = true;
                 }
                 tx.request_poll();
-            })
-            .build(&k_tabs)
+            },
+        )
     });
 
     let menu_trigger = main_menu_trigger(s, &k, &mut layer);
@@ -113,7 +300,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .padding(14.0)
+                .px(12.0)
+                .py(10.0)
                 .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
                     let changed = (s.res_viewport.0 - r[2]).abs() > 0.5
                         || (s.res_viewport.1 - r[3]).abs() > 0.5;
@@ -125,7 +313,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         tx.live_only();
                     }
                 })
-                .child(resources_view(s, &k, dark, reduced_transparency, &budget));
+                .child(resources_view(
+                    s,
+                    &k,
+                    dark,
+                    reduced_motion,
+                    reduced_transparency,
+                    &budget,
+                ));
             if budget.needs_scroll {
                 box_el = box_el.scroll(ScrollSpec {
                     stick_bottom: false,
@@ -138,14 +333,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .padding(14.0)
+            .px(12.0)
+            .py(10.0)
             .child(processes_view(s, &k)),
         Tab::FileSystems => col()
             .key("content")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .padding(14.0)
+            .px(12.0)
+            .py(10.0)
             .child(filesystems_view(s, &k, dark)),
     };
 
@@ -169,10 +366,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    let titlebar = row()
+    let toolbar = row()
         .key("titlebar")
         .w_full()
-        .h(46.0)
+        .h(NAV_TOOLBAR_H)
         .center_y()
         .justify_between()
         .px(12.0)
@@ -189,13 +386,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(menu_trigger),
         );
 
-    let mut base = col()
-        .key("window")
-        .w_full()
-        .h_full()
-        .fill(p.page)
-        .child(titlebar)
-        .child(content);
+    let mut base = col().key("window").w_full().h_full().fill(p.page);
+    // 全屏模式隐藏自绘标题栏（对齐 Rune 原生 `system_headerbar` 行为），释放 34pt 高度。
+    if !full_screen {
+        base = base.child(window_titlebar(p, focused, maximized, reduced_motion));
+    }
+    base = base.child(toolbar).child(content);
 
     for layer_el in dialog_layer(s, &k, p) {
         base = base.child(layer_el);
@@ -203,6 +399,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(toast) = toast_bar(s, &k, p, reduced_transparency) {
         base = base.child(toast);
     }
+    // 窗口浮动圆角包边复用 Rune 内置 `rune-frame-border`（已覆盖浮动/最大化/平铺/全屏退化），
+    // 不再自绘 `window-border` 避免双层叠边与平铺态强画圆角。
     rune_kit::root(base, layer)
 }
 
@@ -332,7 +530,10 @@ fn build_spec() -> AppSpec<State> {
         ],
         ..AppSpec::new(
             "系统监视器",
-            (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H + 46.0),
+            (
+                DEFAULT_VIEWPORT_W,
+                DEFAULT_VIEWPORT_H + NAV_TOOLBAR_H + WINDOW_TITLEBAR_H,
+            ),
             || State::new(None),
             view,
         )
@@ -340,7 +541,11 @@ fn build_spec() -> AppSpec<State> {
 }
 
 fn build_app_with_handle() -> App<State> {
-    let app = App::new(build_spec());
+    let app = App::new(build_spec()).titlebar(
+        Titlebar::new(WINDOW_TITLEBAR_H)
+            .controls(false)
+            .own_frame(true),
+    );
     let handle = app.handle();
     app.init(move || State::new(Some(handle)))
 }
@@ -354,6 +559,7 @@ mod tests {
     use rune::{Env, Mods, Runtime};
 
     use super::*;
+    use crate::state::ThemeMode;
     use crate::sys::{ProcessEntry, ProcessFilter, ProcessState};
 
     fn make_proc(pid: i32, ppid: i32, name: &str, cpu: f64) -> ProcessEntry {
@@ -424,7 +630,7 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("cpu-mover"))
             .expect("cpu-mover");
         assert!(
-            (mover.rect[0] - 26.0).abs() < 1.0,
+            (mover.rect[0] - 24.0).abs() < 1.0,
             "reduced motion must keep canvas unshifted at 0 offset: {:?}",
             mover.rect
         );
@@ -697,5 +903,196 @@ mod tests {
             rt.state.dialog,
             Some(DialogKind::Preferences(PrefsTab::Resources))
         ));
+    }
+
+    #[test]
+    fn titlebar_window_border_segmented_kit_and_donut_boundaries_work() {
+        let light = ThemePalette::for_mode(false);
+        let dark = ThemePalette::for_mode(true);
+        let base_k = light.build_kit(false, false);
+        let dark_k = dark.build_kit(true, false);
+        assert_eq!(base_k.c.hover, light.accent_bg);
+        assert_eq!(base_k.c.border_muted, light.border);
+        for (mode, kit, pal) in [("light", &base_k, light), ("dark", &dark_k, dark)] {
+            assert_eq!(kit.c.bg_accent, pal.primary, "{mode}: bg_accent");
+            assert_eq!(kit.c.bg_contrast, pal.primary, "{mode}: bg_contrast");
+            assert_eq!(
+                kit.c.bg_icon_button_contrast, pal.primary,
+                "{mode}: bg_icon_button_contrast"
+            );
+            assert_eq!(kit.c.layer_03, pal.bar_track, "{mode}: layer_03");
+            assert_eq!(kit.c.layer_04, pal.border_strong, "{mode}: layer_04");
+            assert_ne!(
+                kit.c.layer_04, pal.card,
+                "{mode}: unchecked switch track must remain distinguishable from card background"
+            );
+            assert_eq!(kit.c.knob_on, pal.primary_fg, "{mode}: knob_on");
+            assert_eq!(kit.c.submit_fg, pal.primary_fg, "{mode}: submit_fg");
+            assert_eq!(kit.c.submit_icon, pal.primary_fg, "{mode}: submit_icon");
+            assert_eq!(kit.c.text_contrast, pal.primary_fg, "{mode}: text_contrast");
+            let composite = |overlay: Color, base: Color| {
+                let mixed = rune_kit::over(overlay, base);
+                assert!(
+                    mixed.a >= 0.99,
+                    "{mode}: composited background must be opaque"
+                );
+                mixed
+            };
+            for (state, bg) in [
+                ("rest", kit.c.bg_icon_button_contrast),
+                (
+                    "highlight",
+                    composite(
+                        kit.on(kit.c.submit_highlight, kit.c.bg_icon_button_contrast),
+                        kit.c.bg_icon_button_contrast,
+                    ),
+                ),
+                (
+                    "hover",
+                    composite(
+                        kit.on(kit.c.submit_hover, kit.c.bg_icon_button_contrast),
+                        kit.c.bg_icon_button_contrast,
+                    ),
+                ),
+                (
+                    "pressed",
+                    composite(
+                        kit.on(kit.c.contrast_pressed, kit.c.bg_icon_button_contrast),
+                        kit.c.bg_icon_button_contrast,
+                    ),
+                ),
+            ] {
+                assert!(
+                    kit.c.submit_fg.contrast(bg) >= 3.0,
+                    "{mode}: submit button ({state}) fg/bg contrast must stay readable (got {:.2})",
+                    kit.c.submit_fg.contrast(bg)
+                );
+            }
+            for (state, bg) in [
+                ("rest", kit.c.bg_contrast),
+                (
+                    "hover",
+                    composite(
+                        kit.on(kit.c.contrast_hover, kit.c.bg_contrast),
+                        kit.c.bg_contrast,
+                    ),
+                ),
+                (
+                    "pressed",
+                    composite(
+                        kit.on(kit.c.contrast_pressed, kit.c.bg_contrast),
+                        kit.c.bg_contrast,
+                    ),
+                ),
+            ] {
+                assert!(
+                    kit.c.text_contrast.contrast(bg) >= 3.0,
+                    "{mode}: contrast button ({state}) fg/bg contrast must stay readable (got {:.2})",
+                    kit.c.text_contrast.contrast(bg)
+                );
+            }
+        }
+        assert!((base_k.ty.ui.weight - 400.0).abs() < 0.01);
+        assert_ne!(light.titlebar, dark.titlebar);
+
+        let seg_k = light.segmented_kit(&base_k);
+        assert!((seg_k.ty.ui.weight - 500.0).abs() < 0.01);
+        let seg_m = seg_k.metrics.segmented.expect("segmented metrics");
+        assert!((seg_m.inset - 4.0).abs() < 0.01);
+        assert!((seg_m.height - 34.0).abs() < 0.01);
+
+        // 自定义扇环边界（0%、常规、100%、非有限值）均能安全构造非空 Shape。
+        let _s0 = views::donut_shape(0.0, 46.0, light.chart_mem, light.bar_track);
+        let _s50 = views::donut_shape(50.0, 46.0, light.chart_mem, light.bar_track);
+        let _s100 = views::donut_shape(100.0, 46.0, light.chart_mem, light.bar_track);
+        let _snan = views::donut_shape(f64::NAN, 46.0, light.chart_mem, light.bar_track);
+
+        let app = build_app_with_handle();
+        let mut rt: Runtime<State> = app.headless_runtime((1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        for key in [
+            "window-titlebar",
+            "win-btn-min",
+            "win-btn-max",
+            "win-btn-close",
+            "main-tabs",
+            "cpu-chevron",
+            "mem-donut-ring",
+            "swap-donut-ring",
+        ] {
+            assert!(
+                els.iter().any(|e| e.key.as_deref() == Some(key)),
+                "missing expected aligned element key {key}"
+            );
+        }
+        // 不再自绘重复的 window-border（直接复用 Rune 内置 rune-frame-border）。
+        assert!(
+            !els.iter()
+                .any(|e| e.key.as_deref() == Some("window-border")),
+            "must not emit duplicate self-drawn window-border"
+        );
+        assert!(
+            els.iter().any(|e| e.label.as_deref() == Some("资源(R)")),
+            "top nav tab must carry mnemonic 资源(R)"
+        );
+        let ring = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("mem-donut-ring"))
+            .expect("mem-donut-ring");
+        assert_eq!(ring.role, "progressbar");
+
+        // CPU 图例行间距预算必须与 `flex_wrap().gap(6.0)` 严格一致：
+        // 仅展开 CPU 卡片、视口 1720×919 时，12 核 1 行，24 核 2 行，相差 18 + 6 = 24pt。
+        rt.update(|s, _| {
+            s.res_viewport = (1720.0, 919.0);
+            s.cpu_open = true;
+            s.mem_open = false;
+            s.net_open = false;
+            s.disk_open = false;
+            s.res.core_count = 12;
+        });
+        let h_1_row = resources_layout_budget(&rt.state).chart_h;
+        rt.update(|s, _| s.res.core_count = 24);
+        let h_2_rows = resources_layout_budget(&rt.state).chart_h;
+        assert!(
+            ((h_1_row - h_2_rows) - 24.0).abs() < 0.01,
+            "expected 1-row vs 2-row cpu legend budget delta 24.0pt, got {} - {} = {}",
+            h_1_row,
+            h_2_rows,
+            h_1_row - h_2_rows
+        );
+
+        // 最大化时控制按钮切换为还原语义。
+        rt.set_maximized(true);
+        rt.frame(0.0);
+        let max_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("win-btn-max"))
+            .expect("win-btn-max");
+        assert_eq!(max_btn.label.as_deref(), Some("还原"));
+
+        // 全屏时隐藏自绘标题栏（对齐 Rune 原生 system_headerbar）。
+        rt.set_full_screen(true);
+        rt.frame(0.0);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("window-titlebar")),
+            "fullscreen window must hide custom window-titlebar"
+        );
+        rt.set_full_screen(false);
+        rt.set_maximized(false);
+
+        // 切到减少动效与深色模式，验证折叠箭头仍保持稳定 key 且渲染正常。
+        rt.set_system_reduced_motion(true);
+        rt.update(|s, _| s.prefs.theme = ThemeMode::Dark);
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("cpu-chevron"))
+        );
     }
 }
