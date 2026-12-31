@@ -305,14 +305,17 @@ impl RollingChart {
         let grid = Color { a: 0.12, ..p.text };
         let cross = Color { a: 0.45, ..p.text };
 
-        // 画布宽 = 视口宽 + 一格（画布最右一格滑入视口用）。
-        let (canvas_w, view_w, series_colors, slide_track, shape_rev) = {
+        // 画布宽 = 视口宽 + 一格，向上取整到整数 pt：
+        // 避免 `w / (pts - 1)` 产生小数宽触发 Rune PR #13076 `is_exact_int_rect` 回退，
+        // 同时把 `view_w` 与 `step` 传给 `paint` 以保持与 `Tween::linear(-step)` 及悬停换算对齐。
+        let (canvas_w, view_w, step, series_colors, slide_track, shape_rev) = {
             let l = self.local.borrow();
             let w = l.width.max(1.0);
             let pts = l.frame.pts.max(2);
             let step = w / (pts - 1) as f32;
+            let canvas_w = (w + step).ceil();
             let cols: Vec<Color> = l.frame.series.iter().map(|s| s.stroke).collect();
-            (w + step, w, cols, l.slide_track.clone(), l.shape_rev)
+            (canvas_w, w, step, cols, l.slide_track.clone(), l.shape_rev)
         };
         self.ensure_dot_slots(series_colors.len());
 
@@ -325,20 +328,40 @@ impl RollingChart {
             grid.b.to_bits(),
             grid.a.to_bits(),
         ];
+        let card_bg = p.card;
+        let card_bits = [
+            card_bg.r.to_bits(),
+            card_bg.g.to_bits(),
+            card_bg.b.to_bits(),
+            card_bg.a.to_bits(),
+        ];
         let cached = rune::memo(
             format!("{key}-cached"),
-            (shape_rev, canvas_w.to_bits(), height.to_bits(), grid_bits),
+            (
+                shape_rev,
+                canvas_w.to_bits(),
+                view_w.to_bits(),
+                height.to_bits(),
+                grid_bits,
+                card_bits,
+            ),
             move || {
                 let shape = {
                     let mut local = local_build.borrow_mut();
                     local.height = height;
-                    paint(&local, Shape::new(), canvas_w, height, grid)
+                    paint(&local, Shape::new(), canvas_w, view_w, step, height, grid)
                 };
                 let canvas = canvas(shape)
                     .key(format!("{key_owned}-canvas"))
                     .w(canvas_w)
                     .h(height);
-                el().w(canvas_w).h(height).cache_key(1).child(canvas)
+                // 水平硬裁剪子画布到整数 `[0, canvas_w]`，避免网格线与 `LineCap::Round` 描边
+                // 溢出到 `El::cache()` 外扩的 1 px 透明边缘，确保命中 `PINNED_SLOT_LAYER_OPAQUE`。
+                el().w(canvas_w)
+                    .h(height)
+                    .fill(card_bg)
+                    .cache_key(1)
+                    .child(el().w(canvas_w).h(height).clip_x().child(canvas))
             },
         );
         let mover_base = el()
@@ -551,23 +574,30 @@ pub fn y_for_ratio(ratio: f32, height: f32) -> f32 {
     PAD_Y + (1.0 - r) * usable
 }
 
-/// `canvas_w` = 视口宽 + 一格；内部绘图以视口宽 `w = canvas_w - step` 为基准。
-fn paint(local: &Local, mut shape: Shape, canvas_w: f32, height: f32, grid: Color) -> Shape {
+/// `canvas_w` 为向上取整后的整数画布宽（≥ `view_w + step`）；
+/// 内部绘图以 `view_w` 与 `step` 为基准，确保与 `Tween::linear(-step)` 及悬停换算对齐。
+fn paint(
+    local: &Local,
+    mut shape: Shape,
+    canvas_w: f32,
+    view_w: f32,
+    step: f32,
+    height: f32,
+    grid: Color,
+) -> Shape {
     let frame = &local.frame;
     if canvas_w <= 2.0 || height <= 2.0 || frame.series.is_empty() {
         return shape;
     }
     let pts = frame.pts.max(2);
-    let step = canvas_w / pts as f32;
     let latest = frame.latest_seq as i64;
     let scroll = frame.scroll && latest > 0;
     let right_seq = if scroll { latest - 1 } else { latest };
     let bottom = height - PAD_Y;
-    // 画布坐标：`right_seq` 落在视口右缘 `w = canvas_w - step`；新点到 `w + step`（画布最右一
-    // 格），静止时画布左移一格（slide=-step）使它滑入视口。滚动的初始时刻（progress=0）画布未
-    // 移位，正好显示上一格为最新、新点在视口右缘之外一格。
-    let w = canvas_w - step;
-    let x_of = |seq: i64| w + (seq - right_seq) as f32 * step;
+    // 画布坐标：`right_seq` 落在视口右缘 `view_w`；新点到 `view_w + step`（≤ `canvas_w`），
+    // 静止时画布左移一格（slide=-step）使它滑入视口。滚动的初始时刻（progress=0）画布未移位，
+    // 正好显示上一格为最新、新点在视口右缘之外一格。
+    let x_of = |seq: i64| view_w + (seq - right_seq) as f32 * step;
 
     // 水平网格（对齐右侧 Y 轴刻度）。
     for ratio in &frame.y_ratios {
@@ -777,7 +807,12 @@ mod tests {
                 .expect("test-stage");
             assert!((stage.rect[0] - 10.0).abs() < 0.01);
             assert!((stage.rect[2] - 380.0).abs() < 0.01);
-            assert!((mover.rect[2] - (380.0 + 380.0 / 9.0)).abs() < 0.05);
+            let expected_canvas_w = (380.0 + 380.0_f32 / 9.0).ceil();
+            assert!(
+                (mover.rect[2] - expected_canvas_w).abs() < 0.01 && mover.rect[2].fract() == 0.0,
+                "expected exact integer canvas width {expected_canvas_w}, got {}",
+                mover.rect[2]
+            );
             xs.push(mover.rect[0]);
         }
         assert!(

@@ -317,12 +317,14 @@ fn dialog_panel(
     footer: Option<El>,
 ) -> El {
     let mut header_left = row()
+        .key("dialog-header-left")
         .grow(1.0)
         .center_y()
         .justify_between()
         .gap(12.0)
         .child(
             text(title.to_owned())
+                .key("dialog-title")
                 .font(TextStyle::new(15.0, 600.0))
                 .color(k.c.text_base),
         );
@@ -331,6 +333,7 @@ fn dialog_panel(
     }
 
     let header = row()
+        .key("dialog-header")
         .w_full()
         .min_h(44.0)
         .px(16.0)
@@ -352,16 +355,18 @@ fn dialog_panel(
         );
 
     let mut panel = col()
+        .key("dialog-panel")
         .w(width)
         .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
         .shadow(10.0, 28.0, p.shadow_color)
         .child(header)
-        .child(body);
+        .child(body.key("dialog-body"));
     if let Some(foot) = footer {
         panel = panel.child(
             row()
+                .key("dialog-footer")
                 .w_full()
                 .px(16.0)
                 .py(10.0)
@@ -1097,6 +1102,18 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
     let Some(kind) = s.dialog.clone() else {
         return Vec::new();
     };
+    let dialog_key = match &kind {
+        DialogKind::Preferences(_) => "app-dialog-preferences",
+        DialogKind::ConfirmSignal { .. } => "app-dialog-confirm-signal",
+        DialogKind::Process(_) => "app-dialog-process",
+        DialogKind::MemoryMaps(_) => "app-dialog-memory-maps",
+        DialogKind::OpenFiles(_) => "app-dialog-open-files",
+        DialogKind::Affinity(_) => "app-dialog-affinity",
+        DialogKind::Priority(_) => "app-dialog-priority",
+        DialogKind::SearchOpenFiles => "app-dialog-search-open-files",
+        DialogKind::Shortcuts => "app-dialog-shortcuts",
+        DialogKind::About => "app-dialog-about",
+    };
     let (title, center_tabs, width, body, footer): (String, Option<El>, f32, El, Option<El>) =
         match kind {
             DialogKind::Preferences(tab) => {
@@ -1423,7 +1440,7 @@ pub fn dialog_layer(s: &State, k: &Kit, p: &ThemePalette) -> Vec<El> {
     // 模态遮罩遵循 NSH 版语义：Escape 与按钮关闭，禁用 click_outside；遵循系统减少透明度。
     let scrim = el().fill(p.backdrop).backdrop_blur(BlurTokens::SCRIM_SIGMA);
     let mut layer = Vec::new();
-    HeadlessDialog::new("app-dialog")
+    HeadlessDialog::new(dialog_key)
         .open(true)
         .modal(true)
         .click_outside(false)

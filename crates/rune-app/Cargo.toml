@@ -5,6 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "116e2ff005db50b603d49d1e457e259b7394267c" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "116e2ff005db50b603d49d1e457e259b7394267c", default-features = false, features = ["menu", "table"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "10a7c6727db4dacc20eae98780d3a8aef454bc2a" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "10a7c6727db4dacc20eae98780d3a8aef454bc2a", default-features = false, features = ["menu", "table"] }
 libc = "0.2.191"
